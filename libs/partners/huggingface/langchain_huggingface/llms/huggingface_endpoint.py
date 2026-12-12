@@ -106,7 +106,7 @@ class HuggingFaceEndpoint(LLM):
         providers available for the model, sorted by the user's order in https://hf.co/settings/inference-providers.
         available providers can be found in the [huggingface_hub documentation](https://huggingface.co/docs/huggingface_hub/guides/inference#supported-providers-and-tasks)."""
 
-    huggingfacehub_api_token: SecretStr | None = Field(
+    huggingfacehub_api_token: SecretStr | str | None = Field(
         default_factory=secret_from_env("HUGGINGFACEHUB_API_TOKEN", default=None),
         exclude=True,
         repr=False,
@@ -266,6 +266,8 @@ class HuggingFaceEndpoint(LLM):
     @model_validator(mode="after")
     def validate_environment(self) -> Self:
         """Validate that package is installed and that the API token is valid."""
+        if isinstance(self.huggingfacehub_api_token, str):
+            self.huggingfacehub_api_token = SecretStr(self.huggingfacehub_api_token)
         huggingfacehub_api_token = (
             self.huggingfacehub_api_token.get_secret_value()
             if self.huggingfacehub_api_token
