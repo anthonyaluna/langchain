@@ -1,5 +1,11 @@
 """Compat bridge: convert `AIMessageChunk` streams to protocol events.
 
+!!! warning "Deprecated v3 streaming API"
+
+    Part of the v3 streaming API (`stream_events(version="v3")` and
+    `on_stream_event`), which is deprecated since `langchain-core` 1.10.0 and
+    will be removed in 2.0.0.
+
 The bridge trusts `AIMessageChunk.content_blocks` as the single
 protocol view of any chunk.  That property runs the three-tier lookup
 (`output_version == "v1"` short-circuit, registered translator, or
@@ -47,30 +53,30 @@ from langchain_protocol.protocol import (
     MessageMetadata,
     MessagesData,
     MessageStartData,
-    ReasoningContentBlock,
     ServerToolCall,
     ServerToolCallChunk,
-    TextContentBlock,
     ToolCall,
     ToolCallChunk,
     UsageInfo,
 )
 
+from langchain_core.language_models._finish_reason import _finish_fields
 from langchain_core.messages import AIMessageChunk, BaseMessage
+from langchain_core.utils._gateway import GATEWAY_METADATA_RESPONSE_KEY
 from langchain_core.utils._merge import merge_dicts
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Iterator
+    from collections.abc import AsyncIterator, Iterable, Iterator
 
     from langchain_protocol.protocol import (
-        BlockDelta,
-        BlockDeltaFields,
         ContentBlockDelta,
         DataDelta,
         ReasoningDelta,
         TextDelta,
+        ToolCallDelta,
     )
 
+    from langchain_core.messages.ai import UsageMetadata
     from langchain_core.outputs import ChatGenerationChunk
 
 
@@ -109,38 +115,6 @@ def _to_protocol_block(block: CompatBlock) -> ContentBlock:
 def _to_finalized_block(block: CompatBlock) -> FinalizedContentBlock:
     """Counterpart of `_to_protocol_block` for finalized blocks."""
     return cast("FinalizedContentBlock", block)
-
-
-def _to_block_delta_fields(block: CompatBlock) -> BlockDeltaFields:
-    """Narrow an internal working dict to protocol block-delta fields."""
-    return cast("BlockDeltaFields", block)
-
-
-def _to_content_delta(block: CompatBlock) -> ContentBlockDelta:
-    """Convert a content-block slice/snapshot to an explicit protocol delta."""
-    btype = block.get("type")
-    if btype == "text":
-        return cast("TextDelta", {"type": "text-delta", "text": block.get("text", "")})
-    if btype == "reasoning":
-        return cast(
-            "ReasoningDelta",
-            {
-                "type": "reasoning-delta",
-                "reasoning": block.get("reasoning", ""),
-            },
-        )
-    if "data" in block:
-        delta = cast("DataDelta", {"type": "data-delta", "data": block.get("data", "")})
-        if block.get("encoding") == "base64":
-            delta["encoding"] = "base64"
-        return delta
-    return cast(
-        "BlockDelta",
-        {
-            "type": "block-delta",
-            "fields": _to_block_delta_fields(block),
-        },
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -189,7 +163,7 @@ def _iter_protocol_blocks(msg: BaseMessage) -> list[tuple[Any, CompatBlock]]:
     result: list[tuple[Any, CompatBlock]] = []
     for i, block in enumerate(raw):
         if not isinstance(block, dict):
-            continue
+            continue  # type: ignore[unreachable]
         explicit_idx = block.get("index")
         if explicit_idx is None:
             # No source-side identity. Bucket by (sentinel, block type,
@@ -231,30 +205,45 @@ def _iter_protocol_blocks(msg: BaseMessage) -> list[tuple[Any, CompatBlock]]:
 # of being serialized twice on the wire.
 _HEAVY_FIELDS = frozenset({"args", "data", "output", "transcript", "value"})
 
+_TOOL_CALL_CHUNK_TYPES = frozenset({"tool_call_chunk", "server_tool_call_chunk"})
+
 
 def _start_skeleton(block: CompatBlock) -> ContentBlock:
     """Empty-content placeholder for the `content-block-start` event.
 
     Deltaable block types (text, reasoning, the `_chunk` tool variants)
     get an empty payload so the lifecycle's "start" signal is distinct
-    from the first incremental delta.  Self-contained types (image,
+    from the first incremental delta.  The `_chunk` tool variants also
+    carry the call's `id`, `name` and provider `index`, because
+    `tool-call-delta` carries only args.  Self-contained types (image,
     audio, video, file, non_standard, finalized tool calls) drop their
     heavy payload fields; those are carried by `content-block-finish`.
     Correlation fields (id, name, toolCallId) and small metadata
-    (mime_type, url, status, …) are preserved on the start event.
+    (mime_type, url, status, phase, …) are preserved on the start event.
     """
     btype = block.get("type", "text")
     if btype == "text":
-        return TextContentBlock(type="text", text="")
+        # extras and id
+        text_skel = {
+            k: v for k, v in block.items() if k not in {"text", "index", "annotations"}
+        }
+        text_skel["text"] = ""
+        return _to_protocol_block(text_skel)
     if btype == "reasoning":
-        return ReasoningContentBlock(type="reasoning", reasoning="")
+        # extras and id
+        r_skel = {k: v for k, v in block.items() if k not in {"reasoning", "index"}}
+        r_skel["reasoning"] = ""
+        return _to_protocol_block(r_skel)
     if btype == "tool_call_chunk":
-        return ToolCallChunk(
+        skel = ToolCallChunk(
             type="tool_call_chunk",
             id=block.get("id"),
             name=block.get("name"),
             args="",
         )
+        if block.get("index") is not None:
+            skel["index"] = block["index"]
+        return skel
     if btype == "server_tool_call_chunk":
         s_skel = ServerToolCallChunk(
             type="server_tool_call_chunk",
@@ -264,20 +253,22 @@ def _start_skeleton(block: CompatBlock) -> ContentBlock:
             s_skel["id"] = block["id"]
         if block.get("name") is not None:
             s_skel["name"] = block["name"]
+        if block.get("index") is not None:
+            s_skel["index"] = block["index"]
         return s_skel
 
     stripped: CompatBlock = {k: v for k, v in block.items() if k not in _HEAVY_FIELDS}
     # Restore required-but-heavy fields with minimal placeholders so the
     # start event still validates against the CDDL shape of the block type.
-    if btype in ("tool_call", "server_tool_call"):
+    if btype in {"tool_call", "server_tool_call"}:
         stripped["args"] = {}
     elif btype == "non_standard":
         stripped["value"] = {}
     return _to_protocol_block(stripped)
 
 
-def _should_emit_delta(block: CompatBlock) -> bool:
-    """Whether a per-chunk block carries content worth a delta event.
+def _to_content_delta(block: CompatBlock) -> ContentBlockDelta | None:
+    """Convert a content-block slice to a protocol delta, or `None` if it has none.
 
     Deltaable types emit only when they have fresh content.  Self-contained
     / already-finalized types skip the delta entirely — the `finish`
@@ -285,16 +276,29 @@ def _should_emit_delta(block: CompatBlock) -> bool:
     """
     btype = block.get("type")
     if btype == "text":
-        return bool(block.get("text"))
+        if not block.get("text"):
+            return None
+        return cast("TextDelta", {"type": "text-delta", "text": block["text"]})
     if btype == "reasoning":
-        return bool(block.get("reasoning"))
-    if btype in ("tool_call_chunk", "server_tool_call_chunk"):
-        return bool(
-            block.get("args") or block.get("id") or block.get("name"),
+        if not block.get("reasoning"):
+            return None
+        return cast(
+            "ReasoningDelta",
+            {"type": "reasoning-delta", "reasoning": block["reasoning"]},
         )
-    if "data" in block:
-        return bool(block.get("data"))
-    return False
+    if btype in _TOOL_CALL_CHUNK_TYPES:
+        # Only the args: the call's `id`, `name` and `index` went on its
+        # start. `extras`, and an `id` or `name` arriving after the
+        # start, reach consumers on `content-block-finish`.
+        if not block.get("args"):
+            return None
+        return cast("ToolCallDelta", {"type": "tool-call-delta", "args": block["args"]})
+    if block.get("data"):
+        delta = cast("DataDelta", {"type": "data-delta", "data": block["data"]})
+        if block.get("encoding") == "base64":
+            delta["encoding"] = "base64"
+        return delta
+    return None
 
 
 def _accumulate(state: CompatBlock | None, delta: CompatBlock) -> CompatBlock:
@@ -314,7 +318,7 @@ def _accumulate(state: CompatBlock | None, delta: CompatBlock) -> CompatBlock:
         # on later deltas. Merging (not replacing) keeps earlier keys
         # intact while picking up these late-arriving fields.
         for key, value in delta.items():
-            if key in ("type", "text") or value is None:
+            if key in {"type", "text"} or value is None:
                 continue
             if key == "extras" and isinstance(value, dict):
                 state["extras"] = {**(state.get("extras") or {}), **value}
@@ -327,13 +331,13 @@ def _accumulate(state: CompatBlock | None, delta: CompatBlock) -> CompatBlock:
         # as `extras.signature`; merging (not replacing) keeps earlier
         # keys intact.
         for key, value in delta.items():
-            if key in ("type", "reasoning") or value is None:
+            if key in {"type", "reasoning"} or value is None:
                 continue
             if key == "extras" and isinstance(value, dict):
                 state["extras"] = {**(state.get("extras") or {}), **value}
             else:
                 state[key] = value
-    elif btype in ("tool_call_chunk", "server_tool_call_chunk") and dtype == btype:
+    elif btype in _TOOL_CALL_CHUNK_TYPES and dtype == btype:
         state["args"] = (state.get("args", "") or "") + (delta.get("args") or "")
         if delta.get("id") is not None:
             state["id"] = delta["id"]
@@ -342,7 +346,7 @@ def _accumulate(state: CompatBlock | None, delta: CompatBlock) -> CompatBlock:
     elif btype == dtype and "data" in delta:
         state["data"] = (state.get("data", "") or "") + (delta.get("data") or "")
         for key, value in delta.items():
-            if key in ("type", "data") or value is None:
+            if key in {"type", "data"} or value is None:
                 continue
             if key == "extras" and isinstance(value, dict):
                 state["extras"] = {**(state.get("extras") or {}), **value}
@@ -431,7 +435,7 @@ def _finalize_block(block: CompatBlock) -> FinalizedContentBlock:
     their terminal shape.
     """
     btype = block.get("type")
-    if btype in ("tool_call_chunk", "server_tool_call_chunk"):
+    if btype in _TOOL_CALL_CHUNK_TYPES:
         # Carry provider-specific fields from the accumulated chunk onto
         # the finalized block. Drop the chunk-only keys we rewrite
         # explicitly. `index` is stripped on client-side
@@ -444,7 +448,7 @@ def _finalize_block(block: CompatBlock) -> FinalizedContentBlock:
         client_tool_call = btype == "tool_call_chunk"
         extras_drop = {"type", "id", "name", "args"}
         if client_tool_call:
-            extras_drop = extras_drop | {"index"}
+            extras_drop |= {"index"}
         extras = {
             k: v for k, v in block.items() if k not in extras_drop and v is not None
         }
@@ -473,34 +477,52 @@ def _extract_start_metadata(response_metadata: dict[str, Any]) -> MessageMetadat
     return metadata
 
 
-def _accumulate_usage(
-    current: dict[str, Any] | None, delta: Any
-) -> dict[str, Any] | None:
-    """Sum usage counts and merge detail dicts across chunks."""
-    if not isinstance(delta, dict):
-        return current
-    if current is None:
-        return dict(delta)
-    for key in ("input_tokens", "output_tokens", "total_tokens", "cached_tokens"):
-        if key in delta:
-            current[key] = current.get(key, 0) + delta[key]
-    for detail_key in ("input_token_details", "output_token_details"):
-        if detail_key in delta and isinstance(delta[detail_key], dict):
-            if detail_key not in current:
-                current[detail_key] = {}
-            current[detail_key].update(delta[detail_key])
-    return current
+def _accumulate_usage(current: UsageInfo | None, delta: UsageMetadata) -> UsageInfo:
+    """Sum usage counts and merge detail dicts across chunks.
+
+    `delta` is a chunk's `usage_metadata`; `current` is the running total.
+    Both sides are read and written by literal key so the typed shape is
+    preserved end to end — no `dict[str, Any]` detour.
+    """
+    new: UsageInfo = current if current is not None else {}
+    if "input_tokens" in delta:
+        new["input_tokens"] = new.get("input_tokens", 0) + delta["input_tokens"]
+    if "output_tokens" in delta:
+        new["output_tokens"] = new.get("output_tokens", 0) + delta["output_tokens"]
+    if "total_tokens" in delta:
+        new["total_tokens"] = new.get("total_tokens", 0) + delta["total_tokens"]
+    input_details = delta.get("input_token_details")
+    if input_details:
+        merged_input = new.get("input_token_details", {})
+        merged_input.update(input_details)
+        new["input_token_details"] = merged_input
+    output_details = delta.get("output_token_details")
+    if output_details:
+        merged_output = new.get("output_token_details", {})
+        merged_output.update(output_details)
+        new["output_token_details"] = merged_output
+    return new
 
 
-def _to_protocol_usage(usage: dict[str, Any] | None) -> UsageInfo | None:
-    """Convert accumulated usage to the protocol's `UsageInfo` shape."""
-    if usage is None:
+def _isolate_usage(usage: UsageInfo | None) -> UsageInfo | None:
+    """Copy usage for the event so consumers can't mutate the source message.
+
+    The replay path (`message_to_events`) feeds the live `msg.usage_metadata`,
+    so the emitted event must not share its dicts: copy the top level plus the
+    nested `input_token_details` / `output_token_details` to de-alias it. The
+    streaming accumulator already owns the dicts it builds, so the copy is a
+    harmless no-op on that path.
+    """
+    if not usage:
         return None
-    result: dict[str, Any] = {}
-    for key in ("input_tokens", "output_tokens", "total_tokens", "cached_tokens"):
-        if key in usage:
-            result[key] = usage[key]
-    return cast("UsageInfo", result) if result else None
+    result: UsageInfo = usage.copy()
+    input_details = result.get("input_token_details")
+    if input_details is not None:
+        result["input_token_details"] = input_details.copy()
+    output_details = result.get("output_token_details")
+    if output_details is not None:
+        result["output_token_details"] = output_details.copy()
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -524,16 +546,22 @@ def _build_message_start(
 
 def _build_message_finish(
     *,
-    usage: dict[str, Any] | None,
+    usage: UsageInfo | None,
     response_metadata: dict[str, Any] | None,
     additional_kwargs: dict[str, Any] | None = None,
+    has_tool_calls: bool = False,
+    has_refusal: bool = False,
 ) -> MessageFinishData:
     # Protocol 0.0.9 removed the top-level `reason` field from
     # `MessageFinishData`; the provider's raw `finish_reason` /
-    # `stop_reason` now rides inside `metadata` alongside other
-    # response metadata. Pass it through unchanged.
-    finish_data: dict[str, Any] = {"event": "message-finish"}
-    usage_info = _to_protocol_usage(usage)
+    # `stop_reason` still rides inside `metadata` for backward compat.
+    finish_data: dict[str, Any] = {
+        "event": "message-finish",
+        **_finish_fields(
+            response_metadata, has_tool_calls=has_tool_calls, has_refusal=has_refusal
+        ),
+    }
+    usage_info = _isolate_usage(usage)
     if usage_info is not None:
         finish_data["usage"] = usage_info
     if response_metadata:
@@ -549,6 +577,14 @@ def _build_message_finish(
     if additional_kwargs:
         finish_data["additional_kwargs"] = dict(additional_kwargs)
     return cast("MessageFinishData", finish_data)
+
+
+def _has_tool_calls(blocks: Iterable[CompatBlock]) -> bool:
+    return any(b.get("type") in {"tool_call", "tool_call_chunk"} for b in blocks)
+
+
+def _has_refusal(blocks: Iterable[CompatBlock]) -> bool:
+    return any(b.get("type") == "refusal" for b in blocks)
 
 
 def _finalize_and_build_finish(
@@ -572,6 +608,7 @@ def chunks_to_events(
     chunks: Iterator[ChatGenerationChunk],
     *,
     message_id: str | None = None,
+    generation_info: dict[str, Any] | None = None,
 ) -> Iterator[MessagesData]:
     """Convert a stream of `ChatGenerationChunk` to protocol events.
 
@@ -585,6 +622,7 @@ def chunks_to_events(
     Args:
         chunks: Iterator of `ChatGenerationChunk` from `_stream()`.
         message_id: Optional stable message ID.
+        generation_info: Optional accumulator for tracing-only gateway metadata.
 
     Yields:
         `MessagesData` lifecycle events.
@@ -592,7 +630,7 @@ def chunks_to_events(
     started = False
     blocks: dict[Any, tuple[int, CompatBlock]] = {}
     next_wire_idx = 0
-    usage: dict[str, Any] | None = None
+    usage: UsageInfo | None = None
     response_metadata: dict[str, Any] = {}
     additional_kwargs: dict[str, Any] = {}
 
@@ -614,6 +652,9 @@ def chunks_to_events(
             **(chunk.generation_info or {}),
             **(msg.response_metadata or {}),
         }
+        gateway_metadata = merged_rm.pop(GATEWAY_METADATA_RESPONSE_KEY, None)
+        if generation_info is not None and isinstance(gateway_metadata, dict):
+            generation_info[GATEWAY_METADATA_RESPONSE_KEY] = gateway_metadata
         if merged_rm:
             response_metadata.update(merged_rm)
 
@@ -645,17 +686,12 @@ def chunks_to_events(
             else:
                 wire_idx, existing = blocks[key]
                 blocks[key] = (wire_idx, _accumulate(existing, block))
-            if _should_emit_delta(block):
-                wire_idx, current = blocks[key]
-                is_block_delta = block.get("type") in (
-                    "tool_call_chunk",
-                    "server_tool_call_chunk",
-                )
-                delta_source = current if is_block_delta else block
+            delta = _to_content_delta(block)
+            if delta is not None:
                 yield ContentBlockDeltaData(
                     event="content-block-delta",
                     index=wire_idx,
-                    delta=_to_content_delta(delta_source or block),
+                    delta=delta,
                 )
 
         if msg.usage_metadata:
@@ -671,6 +707,8 @@ def chunks_to_events(
         usage=usage,
         response_metadata=response_metadata,
         additional_kwargs=additional_kwargs,
+        has_tool_calls=_has_tool_calls(block for _, block in blocks.values()),
+        has_refusal=_has_refusal(block for _, block in blocks.values()),
     )
 
 
@@ -678,12 +716,13 @@ async def achunks_to_events(
     chunks: AsyncIterator[ChatGenerationChunk],
     *,
     message_id: str | None = None,
+    generation_info: dict[str, Any] | None = None,
 ) -> AsyncIterator[MessagesData]:
     """Async variant of `chunks_to_events`."""
     started = False
     blocks: dict[Any, tuple[int, CompatBlock]] = {}
     next_wire_idx = 0
-    usage: dict[str, Any] | None = None
+    usage: UsageInfo | None = None
     response_metadata: dict[str, Any] = {}
     additional_kwargs: dict[str, Any] = {}
 
@@ -699,6 +738,9 @@ async def achunks_to_events(
             **(chunk.generation_info or {}),
             **(msg.response_metadata or {}),
         }
+        gateway_metadata = merged_rm.pop(GATEWAY_METADATA_RESPONSE_KEY, None)
+        if generation_info is not None and isinstance(gateway_metadata, dict):
+            generation_info[GATEWAY_METADATA_RESPONSE_KEY] = gateway_metadata
         if merged_rm:
             response_metadata.update(merged_rm)
 
@@ -725,17 +767,12 @@ async def achunks_to_events(
             else:
                 wire_idx, existing = blocks[key]
                 blocks[key] = (wire_idx, _accumulate(existing, block))
-            if _should_emit_delta(block):
-                wire_idx, current = blocks[key]
-                is_block_delta = block.get("type") in (
-                    "tool_call_chunk",
-                    "server_tool_call_chunk",
-                )
-                delta_source = current if is_block_delta else block
+            delta = _to_content_delta(block)
+            if delta is not None:
                 yield ContentBlockDeltaData(
                     event="content-block-delta",
                     index=wire_idx,
-                    delta=_to_content_delta(delta_source or block),
+                    delta=delta,
                 )
 
         if msg.usage_metadata:
@@ -751,6 +788,8 @@ async def achunks_to_events(
         usage=usage,
         response_metadata=response_metadata,
         additional_kwargs=additional_kwargs,
+        has_tool_calls=_has_tool_calls(block for _, block in blocks.values()),
+        has_refusal=_has_refusal(block for _, block in blocks.values()),
     )
 
 
@@ -767,9 +806,10 @@ def message_to_events(
     downstream see a uniform event shape regardless of source.
 
     Text and reasoning blocks emit a single `content-block-delta` with
-    the full accumulated content.  Already-finalized blocks (tool_call,
-    server_tool_call, image, etc.) skip the delta and rely on the
-    `content-block-finish` event alone.
+    the full accumulated content, and tool-call chunk blocks a single
+    `tool-call-delta` with their full args.  Already-finalized blocks
+    (tool_call, server_tool_call, image, etc.) skip the delta and rely
+    on the `content-block-finish` event alone.
 
     Args:
         msg: The finalized message — typically an `AIMessage`.
@@ -787,11 +827,12 @@ def message_to_events(
             index=wire_idx,
             content=_start_skeleton(block),
         )
-        if _should_emit_delta(block):
+        delta = _to_content_delta(block)
+        if delta is not None:
             yield ContentBlockDeltaData(
                 event="content-block-delta",
                 index=wire_idx,
-                delta=_to_content_delta(block),
+                delta=delta,
             )
         yield ContentBlockFinishData(
             event="content-block-finish",
@@ -802,6 +843,8 @@ def message_to_events(
     yield _build_message_finish(
         usage=getattr(msg, "usage_metadata", None),
         response_metadata=response_metadata,
+        has_tool_calls=bool(getattr(msg, "tool_calls", None)),
+        has_refusal=any(b["type"] == "refusal" for b in msg.content_blocks),
     )
 
 

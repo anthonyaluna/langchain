@@ -154,6 +154,9 @@ DISALLOW_LOAD_FROM_PATH = [
     "langchain",
 ]
 
+_MAX_DEPTH = 200
+"""Maximum nesting depth of dicts and lists that `load()` will walk."""
+
 ALL_SERIALIZABLE_MAPPINGS = {
     **SERIALIZABLE_MAPPING,
     **OLD_CORE_NAMESPACES_MAPPING,
@@ -321,7 +324,7 @@ def _compute_allowed_class_paths(
         if not isinstance(allowed_obj, type) or not issubclass(
             allowed_obj, Serializable
         ):
-            msg = "allowed_objects must contain Serializable subclasses."
+            msg = "allowed_objects must contain Serializable subclasses."  # type: ignore[unreachable]
             raise TypeError(msg)
 
         class_path = tuple(allowed_obj.lc_id())
@@ -440,9 +443,7 @@ class Reviver:
         # - Explicit list -> compute from those classes
         if allowed_objects in ("all", "core", "messages"):
             self.allowed_class_paths: set[tuple[str, ...]] | None = (
-                _get_default_allowed_class_paths(
-                    cast("Literal['all', 'core', 'messages']", allowed_objects)
-                ).copy()
+                _get_default_allowed_class_paths(allowed_objects).copy()
             )
             # Add paths from additional_import_mappings to the defaults
             if self.additional_import_mappings:
@@ -565,7 +566,7 @@ class Reviver:
                 msg = f"Invalid namespace: {value}"
                 raise ValueError(msg)
 
-            return cls(**kwargs)
+            return cls(**cls._lc_load_kwargs(kwargs))
 
         return value
 
@@ -652,7 +653,8 @@ def loads(
         Revived LangChain objects.
 
     Raises:
-        ValueError: If an object's class path is not in the `allowed_objects` allowlist.
+        ValueError: If an object's class path is not in the `allowed_objects` allowlist,
+            or if the input is nested more than 200 levels deep.
     """
     if allowed_objects is None:
         warn_deprecated(
@@ -697,8 +699,7 @@ def load(
 ) -> Any:
     """Revive a LangChain class from a JSON object.
 
-    Use this if you already have a parsed JSON object, eg. from `json.load` or
-    `orjson.loads`.
+    Use this if you already have a parsed JSON object, e.g. from `json.loads`.
 
     Only classes in the allowlist can be instantiated. The default allowlist
     includes core LangChain types (messages, prompts, documents, etc.). See
@@ -765,7 +766,8 @@ def load(
         Revived LangChain objects.
 
     Raises:
-        ValueError: If an object's class path is not in the `allowed_objects` allowlist.
+        ValueError: If an object's class path is not in the `allowed_objects` allowlist,
+            or if the input is nested more than 200 levels deep.
 
     Example:
         ```python
@@ -813,7 +815,10 @@ def load(
         init_validator=init_validator,
     )
 
-    def _load(obj: Any) -> Any:
+    def _load(obj: Any, depth: int = 0) -> Any:
+        if depth > _MAX_DEPTH:
+            msg = f"Cannot load object nested more than {_MAX_DEPTH} levels deep."
+            raise ValueError(msg)
         if isinstance(obj, dict):
             # Check for escaped dict FIRST (before recursing).
             # Escaped dicts are user data that should NOT be processed as LC objects.
@@ -821,10 +826,10 @@ def load(
                 return _unescape_value(obj)
 
             # Not escaped - recurse into children then apply reviver
-            loaded_obj = {k: _load(v) for k, v in obj.items()}
+            loaded_obj = {k: _load(v, depth + 1) for k, v in obj.items()}
             return reviver(loaded_obj)
         if isinstance(obj, list):
-            return [_load(o) for o in obj]
+            return [_load(o, depth + 1) for o in obj]
         return obj
 
     return _load(obj)

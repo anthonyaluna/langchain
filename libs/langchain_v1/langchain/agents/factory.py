@@ -3,46 +3,64 @@
 from __future__ import annotations
 
 import functools
+import importlib
 import itertools
+import re
 from dataclasses import dataclass, field, fields
 from typing import (
     TYPE_CHECKING,
     Annotated,
     Any,
     Generic,
+    NotRequired,
+    Required,
     cast,
     get_args,
     get_origin,
     get_type_hints,
+    overload,
 )
 
+from langchain_core._api import warn_deprecated
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, AnyMessage, SystemMessage, ToolMessage
+from langchain_core.messages import (
+    AIMessage,
+    AnyMessage,
+    RemoveMessage,
+    SystemMessage,
+    ToolMessage,
+)
 from langchain_core.tools import BaseTool
 from langgraph._internal._runnable import RunnableCallable
 from langgraph.constants import END, START
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.graph.state import StateGraph
 from langgraph.prebuilt import ToolCallTransformer
 from langgraph.prebuilt.tool_node import ToolNode
 from langgraph.types import Command, Send
 from langsmith import traceable
-from typing_extensions import NotRequired, Required, TypedDict
+from typing_extensions import TypedDict
 
 from langchain.agents._subagent_transformer import SubagentTransformer
+from langchain.agents.middleware._trace_policy import (
+    _node_trace_policy,
+    _resolved_transform,
+)
+from langchain.agents.middleware.internal_call_transformer import InternalCallTransformer
 from langchain.agents.middleware.types import (
     AgentMiddleware,
     AgentState,
     ContextT,
     ExtendedModelResponse,
+    InputAgentState,
     JumpTo,
     ModelRequest,
     ModelResponse,
     OmitFromSchema,
+    OutputAgentState,
     ResponseT,
     StateT_co,
     ToolCallRequest,
-    _InputAgentState,
-    _OutputAgentState,
 )
 from langchain.agents.structured_output import (
     AutoStrategy,
@@ -60,9 +78,9 @@ from langchain.chat_models import init_chat_model
 
 @dataclass
 class _ComposedExtendedModelResponse(Generic[ResponseT]):
-    """Internal result from composed ``wrap_model_call`` middleware.
+    """Internal result from composed `wrap_model_call` middleware.
 
-    Unlike ``ExtendedModelResponse`` (user-facing, single command), this holds the
+    Unlike `ExtendedModelResponse` (user-facing, single command), this holds the
     full list of commands accumulated across all middleware layers during
     composition.
     """
@@ -75,8 +93,9 @@ class _ComposedExtendedModelResponse(Generic[ResponseT]):
 
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Iterable, Sequence
 
+    from langchain_core.messages import InvalidToolCall
     from langchain_core.runnables import Runnable, RunnableConfig
     from langgraph.cache.base import BaseCache
     from langgraph.graph.state import CompiledStateGraph
@@ -138,7 +157,7 @@ Option 2: Handle dynamic tools in middleware (for tools created at runtime)
 
 
 def _scrub_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
-    """Remove ``runtime`` and ``handler`` from trace inputs before sending to LangSmith."""
+    """Remove `runtime` and `handler` from trace inputs before sending to LangSmith."""
     filtered = inputs.copy()
     filtered.pop("handler", None)
     req = filtered.get("request")
@@ -149,14 +168,43 @@ def _scrub_inputs(inputs: dict[str, Any]) -> dict[str, Any]:
     return filtered
 
 
+def _wrap_trace_kwargs(middleware: AgentMiddleware[Any, Any]) -> dict[str, Any]:
+    """`traceable` kwargs for a middleware's `wrap_*` hook spans.
+
+    The `_scrub_inputs` baseline (strip the unserializable `handler`/`runtime`) always
+    runs first; the effective `TracePolicy` (the middleware's own, else the process-wide
+    default) composes on top. The effective policy is resolved at call time, so a
+    `configure_trace_policy` call after `create_agent` still applies.
+    """
+    process_inputs = _resolved_transform(middleware.trace_policy, "process_inputs")
+    process_outputs = _resolved_transform(middleware.trace_policy, "process_outputs")
+    return {
+        "process_inputs": lambda inputs: process_inputs(_scrub_inputs(inputs)),
+        "process_outputs": process_outputs,
+    }
+
+
 FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT = [
-    # if model profile data are not available, these models are assumed to support
-    # structured output
-    "grok",
-    "gpt-5",
-    "gpt-4.1",
-    "gpt-4o",
-    "gpt-oss",
+    # If model profile data are not available, model names matching these patterns
+    # are assumed to support provider-native structured output. These are regexes
+    # so matches stay bounded to model-name segments instead of arbitrary substrings.
+    r"(^|[/:.])gpt-4\.1($|[-/:])",
+    r"(^|[/:.])gpt-4o($|[-/:])",
+    r"(^|[/:.])gpt-5($|[-/:])",
+    r"(^|[/:.])gpt-5\.1($|[-/:])",
+    r"(^|[/:.])gpt-5\.2(-\d{4}-\d{2}-\d{2})?($|[/:])",
+    r"(^|[/:.])gpt-5\.2-(chat|codex)($|[-/:])",
+    r"(^|[/:.])gpt-5\.3($|[-/:])",
+    r"(^|[/:.])gpt-5\.4(-\d{4}-\d{2}-\d{2})?($|[/:])",
+    r"(^|[/:.])gpt-5\.4-(mini|nano)($|[-/:])",
+    r"(^|[/:.])gpt-5\.5($|[-/:])",
+    r"(^|[/:.])gpt-6-(astra|luna|sol)($|[-/:])",
+    r"(^|[/:.])claude-(fable|mythos)-5(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])",
+    r"(^|[/:.])claude-haiku-4-5(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])",
+    r"(^|[/:.])claude-opus-4-(5|6|7|8)(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])",
+    r"(^|[/:.])claude-sonnet-4-(5|6)(?:-\d{8})?(?:-v\d(?::\d)?)?($|[/:])",
+    r"(^|[/:.])grok-4($|[-.:/])",
+    r"(^|[/:.])grok-build($|[-/:])",
 ]
 
 
@@ -165,8 +213,8 @@ def _normalize_to_model_response(
 ) -> ModelResponse:
     """Normalize middleware return value to ModelResponse.
 
-    At inner composition boundaries, ``ExtendedModelResponse`` is unwrapped to its
-    underlying ``ModelResponse`` so that inner middleware always sees ``ModelResponse``
+    At inner composition boundaries, `ExtendedModelResponse` is unwrapped to its
+    underlying `ModelResponse` so that inner middleware always sees `ModelResponse`
     from the handler.
     """
     if isinstance(result, AIMessage):
@@ -179,6 +227,9 @@ def _normalize_to_model_response(
 def _build_commands(
     model_response: ModelResponse,
     middleware_commands: list[Command[Any]] | None = None,
+    *,
+    has_structured_output: bool = False,
+    repaired_messages: list[AnyMessage] | None = None,
 ) -> list[Command[Any]]:
     """Build a list of Commands from a model response and middleware commands.
 
@@ -190,14 +241,28 @@ def _build_commands(
             structured output.
         middleware_commands: Commands accumulated from middleware layers during
             composition (inner-first ordering).
+        has_structured_output: Whether the agent was configured with a
+            `response_format`. When `True` and no structured response was
+            produced, `structured_response` is explicitly cleared to avoid a
+            stale value from a previous checkpointed turn.
+        repaired_messages: Complete message history after repairing invalid tool calls.
 
     Returns:
-        List of ``Command`` objects ready to be returned from a model node.
+        List of `Command` objects ready to be returned from a model node.
     """
-    state: dict[str, Any] = {"messages": model_response.result}
+    messages = model_response.result
+    if repaired_messages is not None:
+        messages = [
+            RemoveMessage(id=REMOVE_ALL_MESSAGES),
+            *repaired_messages,
+            *model_response.result,
+        ]
+    state: dict[str, Any] = {"messages": messages}
 
     if model_response.structured_response is not None:
         state["structured_response"] = model_response.structured_response
+    elif has_structured_output:
+        state["structured_response"] = None
 
     for cmd in middleware_commands or []:
         if cmd.goto:
@@ -221,7 +286,7 @@ def _build_commands(
 def _chain_model_call_handlers(
     handlers: Sequence[_ModelCallHandler[ContextT]],
 ) -> _ComposedModelCallHandler[ContextT] | None:
-    """Compose multiple ``wrap_model_call`` handlers into single middleware stack.
+    """Compose multiple `wrap_model_call` handlers into single middleware stack.
 
     Composes handlers so first in list becomes outermost layer. Each handler receives a
     handler callback to execute inner layers. Commands from each layer are accumulated
@@ -233,8 +298,8 @@ def _chain_model_call_handlers(
             First handler wraps all others.
 
     Returns:
-        Composed handler returning ``_ComposedExtendedModelResponse``,
-        or ``None`` if handlers empty.
+        Composed handler returning `_ComposedExtendedModelResponse`,
+        or `None` if handlers empty.
     """
     if not handlers:
         return None
@@ -313,7 +378,7 @@ def _chain_model_call_handlers(
 def _chain_async_model_call_handlers(
     handlers: Sequence[_AsyncModelCallHandler[ContextT]],
 ) -> _ComposedAsyncModelCallHandler[ContextT] | None:
-    """Compose multiple async ``wrap_model_call`` handlers into single middleware stack.
+    """Compose multiple async `wrap_model_call` handlers into single middleware stack.
 
     Commands from each layer are accumulated into a list (inner-first, then outer)
     without merging.
@@ -324,8 +389,8 @@ def _chain_async_model_call_handlers(
             First handler wraps all others.
 
     Returns:
-        Composed async handler returning ``_ComposedExtendedModelResponse``,
-        or ``None`` if handlers empty.
+        Composed async handler returning `_ComposedExtendedModelResponse`,
+        or `None` if handlers empty.
     """
     if not handlers:
         return None
@@ -414,7 +479,11 @@ def _resolve_schemas(schemas: list[type]) -> tuple[type, type, type]:
     same field is declared by multiple schemas.  Duplicates are harmless — a type
     that appears more than once is processed at its last position.
     """
-    schema_hints = {schema: _get_schema_type_hints(schema) for schema in schemas}
+    schema_hints: dict[type, dict[str, Any]] = {}
+    for schema in schemas:
+        # Reinsert duplicates so dict iteration reflects their final position.
+        schema_hints.pop(schema, None)
+        schema_hints[schema] = _get_schema_type_hints(schema)
     return (
         _resolve_schema(schema_hints, "StateSchema", None),
         _resolve_schema(schema_hints, "InputSchema", "input"),
@@ -454,7 +523,9 @@ def _resolve_schema(
             if not should_omit:
                 all_annotations[field_name] = field_type
 
-    return TypedDict(schema_name, all_annotations)  # type: ignore[operator]
+    # `TypedDict` dynamically creates a class, but type checkers don't infer that
+    # the runtime result satisfies this function's `type` return contract.
+    return cast("type", TypedDict(schema_name, all_annotations))  # type: ignore[operator]
 
 
 def _extract_metadata(type_: type) -> list[Any]:
@@ -493,7 +564,8 @@ def _get_can_jump_to(middleware: AgentMiddleware[Any, Any], hook_name: str) -> l
         and sync_method is not base_sync_method
         and hasattr(sync_method, "__can_jump_to__")
     ):
-        return sync_method.__can_jump_to__
+        # `hasattr` proves the metadata exists at runtime, but not its value type.
+        return cast("list[JumpTo]", sync_method.__can_jump_to__)
 
     # Try async method - only if it's overridden from base class
     async_method = getattr(middleware.__class__, f"a{hook_name}", None)
@@ -502,7 +574,8 @@ def _get_can_jump_to(middleware: AgentMiddleware[Any, Any], hook_name: str) -> l
         and async_method is not base_async_method
         and hasattr(async_method, "__can_jump_to__")
     ):
-        return async_method.__can_jump_to__
+        # `hasattr` proves the metadata exists at runtime, but not its value type.
+        return cast("list[JumpTo]", async_method.__can_jump_to__)
 
     return []
 
@@ -546,10 +619,33 @@ def _supports_provider_strategy(
             return True
 
     return (
-        any(part in model_name.lower() for part in FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT)
+        any(
+            re.search(pattern, model_name.lower())
+            for pattern in FALLBACK_MODELS_WITH_STRUCTURED_OUTPUT
+        )
         if model_name
         else False
     )
+
+
+def _is_openai_compatible_model(model: BaseChatModel) -> bool:
+    """Check if a model inherits from `BaseChatOpenAI`.
+
+    Used to redundantly set `strict=True` on tools when `response_format` is
+    provided, as older versions of `langchain-openai` do not auto-set it.
+    Covers `ChatOpenAI`, `ChatDeepSeek`, `ChatXAI`, etc.
+
+    Args:
+        model: The chat model to check.
+
+    Returns:
+        `True` if the model inherits from `BaseChatOpenAI`, `False` otherwise.
+    """
+    try:
+        base_chat_openai = importlib.import_module("langchain_openai.chat_models.base")
+    except ImportError:
+        return False
+    return isinstance(model, base_chat_openai.BaseChatOpenAI)
 
 
 def _handle_structured_output_error(
@@ -580,6 +676,40 @@ def _handle_structured_output_error(
             return True, STRUCTURED_OUTPUT_ERROR_TEMPLATE.format(error=str(exception))
         return False, ""
     return True, handle_errors(exception)
+
+
+def _invalid_tool_call_message(tool_call: InvalidToolCall) -> ToolMessage | None:
+    tool_call_id = tool_call.get("id")
+    if tool_call_id is None:
+        return None
+    name = tool_call.get("name") or "unknown"
+    return ToolMessage(
+        content=(
+            f"Tool call {name} with id {tool_call_id} could not be executed - "
+            "arguments were malformed or truncated."
+        ),
+        name=name,
+        tool_call_id=tool_call_id,
+        status="error",
+    )
+
+
+def _patch_invalid_tool_calls(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
+    answered_ids = {
+        message.tool_call_id for message in messages if isinstance(message, ToolMessage)
+    }
+    patched_messages: list[AnyMessage] = []
+    for message in messages:
+        patched_messages.append(message)
+        if not isinstance(message, AIMessage):
+            continue
+        for tool_call in message.invalid_tool_calls:
+            if tool_call.get("id") in answered_ids:
+                continue
+            if tool_message := _invalid_tool_call_message(tool_call):
+                patched_messages.append(tool_message)
+                answered_ids.add(tool_message.tool_call_id)
+    return patched_messages
 
 
 def _chain_tool_call_wrappers(
@@ -694,6 +824,76 @@ def _chain_async_tool_call_wrappers(
     return result
 
 
+# No `response_format`: there is no structured output, so `ResponseT` resolves to `Any`.
+@overload
+def create_agent(
+    model: str | BaseChatModel,
+    tools: Sequence[BaseTool | Callable[..., Any] | dict[str, Any]] | None = None,
+    *,
+    system_prompt: str | SystemMessage | None = None,
+    middleware: Sequence[AgentMiddleware[StateT_co, ContextT]] = (),
+    response_format: None = None,
+    state_schema: None = None,
+    context_schema: type[ContextT] | None = None,
+    checkpointer: Checkpointer | None = None,
+    store: BaseStore | None = None,
+    interrupt_before: list[str] | None = None,
+    interrupt_after: list[str] | None = None,
+    debug: bool = False,
+    name: str | None = None,
+    cache: BaseCache[Any] | None = None,
+    transformers: Sequence[TransformerFactory] | None = None,
+) -> CompiledStateGraph[AgentState[Any], ContextT, InputAgentState, OutputAgentState[Any]]: ...
+
+
+# Raw-dict `response_format`: structured output is an untyped `dict[str, Any]`.
+@overload
+def create_agent(
+    model: str | BaseChatModel,
+    tools: Sequence[BaseTool | Callable[..., Any] | dict[str, Any]] | None = None,
+    *,
+    system_prompt: str | SystemMessage | None = None,
+    middleware: Sequence[AgentMiddleware[StateT_co, ContextT]] = (),
+    response_format: dict[str, Any],
+    state_schema: type[AgentState[dict[str, Any]]] | None = None,
+    context_schema: type[ContextT] | None = None,
+    checkpointer: Checkpointer | None = None,
+    store: BaseStore | None = None,
+    interrupt_before: list[str] | None = None,
+    interrupt_after: list[str] | None = None,
+    debug: bool = False,
+    name: str | None = None,
+    cache: BaseCache[Any] | None = None,
+    transformers: Sequence[TransformerFactory] | None = None,
+) -> CompiledStateGraph[
+    AgentState[dict[str, Any]], ContextT, InputAgentState, OutputAgentState[dict[str, Any]]
+]: ...
+
+
+# Schema-typed `response_format`: `ResponseT` is inferred from the schema/type.
+@overload
+def create_agent(
+    model: str | BaseChatModel,
+    tools: Sequence[BaseTool | Callable[..., Any] | dict[str, Any]] | None = None,
+    *,
+    system_prompt: str | SystemMessage | None = None,
+    middleware: Sequence[AgentMiddleware[StateT_co, ContextT]] = (),
+    response_format: ResponseFormat[ResponseT] | type[ResponseT] | None = None,
+    state_schema: type[AgentState[ResponseT]] | None = None,
+    context_schema: type[ContextT] | None = None,
+    checkpointer: Checkpointer | None = None,
+    store: BaseStore | None = None,
+    interrupt_before: list[str] | None = None,
+    interrupt_after: list[str] | None = None,
+    debug: bool = False,
+    name: str | None = None,
+    cache: BaseCache[Any] | None = None,
+    transformers: Sequence[TransformerFactory] | None = None,
+) -> CompiledStateGraph[
+    AgentState[ResponseT], ContextT, InputAgentState, OutputAgentState[ResponseT]
+]: ...
+
+
 def create_agent(
     model: str | BaseChatModel,
     tools: Sequence[BaseTool | Callable[..., Any] | dict[str, Any]] | None = None,
@@ -712,7 +912,7 @@ def create_agent(
     cache: BaseCache[Any] | None = None,
     transformers: Sequence[TransformerFactory] | None = None,
 ) -> CompiledStateGraph[
-    AgentState[ResponseT], ContextT, _InputAgentState, _OutputAgentState[ResponseT]
+    AgentState[ResponseT], ContextT, InputAgentState, OutputAgentState[ResponseT]
 ]:
     """Creates an agent graph that calls tools in a loop until a stopping condition is met.
 
@@ -722,7 +922,7 @@ def create_agent(
     Args:
         model: The language model for the agent.
 
-            Can be a string identifier (e.g., `"openai:gpt-4"`) or a direct chat model
+            Can be a string identifier (e.g., `"openai:gpt-5.5"`) or a direct chat model
             instance (e.g., [`ChatOpenAI`][langchain_openai.ChatOpenAI] or other another
             [LangChain chat model](https://docs.langchain.com/oss/python/integrations/chat)).
 
@@ -814,6 +1014,13 @@ def create_agent(
             factories declared by middleware via
             `AgentMiddleware.transformers`, then any factories supplied here.
 
+            !!! warning "Deprecated"
+                Deprecated since langchain 1.7.0 and will be removed in 2.0.0,
+                along with `AgentMiddleware.transformers`. Stream transformers
+                only apply to event streaming (`stream_events(version="v3")`),
+                which is deprecated. To stream custom data, write it with
+                `get_stream_writer()` and read it with `stream_mode="custom"`.
+
     Returns:
         A compiled `StateGraph` that can be used for chat interactions.
 
@@ -839,7 +1046,7 @@ def create_agent(
 
 
         graph = create_agent(
-            model="anthropic:claude-sonnet-4-5-20250929",
+            model="anthropic:claude-sonnet-5-5",
             tools=[check_weather],
             system_prompt="You are a helpful assistant",
         )
@@ -907,9 +1114,7 @@ def create_agent(
     wrap_tool_call_wrapper = None
     if middleware_w_wrap_tool_call:
         wrappers = [
-            traceable(name=f"{m.name}.wrap_tool_call", process_inputs=_scrub_inputs)(
-                m.wrap_tool_call
-            )
+            traceable(name=f"{m.name}.wrap_tool_call", **_wrap_trace_kwargs(m))(m.wrap_tool_call)
             for m in middleware_w_wrap_tool_call
         ]
         wrap_tool_call_wrapper = _chain_tool_call_wrappers(wrappers)
@@ -928,9 +1133,7 @@ def create_agent(
     awrap_tool_call_wrapper = None
     if middleware_w_awrap_tool_call:
         async_wrappers = [
-            traceable(name=f"{m.name}.awrap_tool_call", process_inputs=_scrub_inputs)(
-                m.awrap_tool_call
-            )
+            traceable(name=f"{m.name}.awrap_tool_call", **_wrap_trace_kwargs(m))(m.awrap_tool_call)
             for m in middleware_w_awrap_tool_call
         ]
         awrap_tool_call_wrapper = _chain_async_tool_call_wrappers(async_wrappers)
@@ -1016,9 +1219,7 @@ def create_agent(
     wrap_model_call_handler = None
     if middleware_w_wrap_model_call:
         sync_handlers = [
-            traceable(name=f"{m.name}.wrap_model_call", process_inputs=_scrub_inputs)(
-                m.wrap_model_call
-            )
+            traceable(name=f"{m.name}.wrap_model_call", **_wrap_trace_kwargs(m))(m.wrap_model_call)
             for m in middleware_w_wrap_model_call
         ]
         wrap_model_call_handler = _chain_model_call_handlers(sync_handlers)
@@ -1027,7 +1228,7 @@ def create_agent(
     awrap_model_call_handler = None
     if middleware_w_awrap_model_call:
         async_handlers = [
-            traceable(name=f"{m.name}.awrap_model_call", process_inputs=_scrub_inputs)(
+            traceable(name=f"{m.name}.awrap_model_call", **_wrap_trace_kwargs(m))(
                 m.awrap_model_call
             )
             for m in middleware_w_awrap_model_call
@@ -1046,7 +1247,7 @@ def create_agent(
 
     # create graph, add nodes
     graph: StateGraph[
-        AgentState[ResponseT], ContextT, _InputAgentState, _OutputAgentState[ResponseT]
+        AgentState[ResponseT], ContextT, InputAgentState, OutputAgentState[ResponseT]
     ] = StateGraph(
         state_schema=resolved_state_schema,
         input_schema=input_schema,
@@ -1237,18 +1438,32 @@ def create_agent(
         # and dicts (built-ins)
         final_tools = list(request.tools)
         if isinstance(effective_response_format, ToolStrategy):
-            # Add structured output tools to final tools list
-            structured_tools = [info.tool for info in structured_output_tools.values()]
+            # Add structured output tools to final tools list, narrowed to only the
+            # schemas present in the (possibly middleware-narrowed) response format.
+            # This ensures middleware that narrows a union `ToolStrategy` to a subset
+            # via `request.override()` actually restricts which structured output
+            # tools the model can choose from.
+            narrowed_tool_names = {spec.name for spec in effective_response_format.schema_specs}
+            structured_tools = [
+                info.tool
+                for name, info in structured_output_tools.items()
+                if name in narrowed_tool_names
+            ]
             final_tools.extend(structured_tools)
 
         # Bind model based on effective response format
         if isinstance(effective_response_format, ProviderStrategy):
             # (Backward compatibility) Use OpenAI format structured output
+            # Redundantly set strict=True on tools for OpenAI-compatible models, as older
+            # versions of langchain-openai do not auto-set it in bind_tools.
             kwargs = effective_response_format.to_model_kwargs()
+            bind_kwargs: dict[str, Any] = {**kwargs, **request.model_settings}
+            if _is_openai_compatible_model(request.model) and not getattr(
+                request.model, "use_responses_api", False
+            ):
+                bind_kwargs["strict"] = True
             return (
-                request.model.bind_tools(
-                    final_tools, strict=True, **kwargs, **request.model_settings
-                ),
+                request.model.bind_tools(final_tools, **bind_kwargs),
                 effective_response_format,
             )
 
@@ -1316,23 +1531,34 @@ def create_agent(
 
     def model_node(state: AgentState[Any], runtime: Runtime[ContextT]) -> list[Command[Any]]:
         """Sync model request handler with sequential middleware processing."""
+        messages = _patch_invalid_tool_calls(state["messages"])
         request = ModelRequest(
             model=model,
             tools=default_tools,
             system_message=system_message,
             response_format=initial_response_format,
-            messages=state["messages"],
+            messages=messages,
             tool_choice=None,
             state=state,
             runtime=runtime,
         )
 
+        has_structured_output = initial_response_format is not None
         if wrap_model_call_handler is None:
             model_response = _execute_model_sync(request)
-            return _build_commands(model_response)
+            return _build_commands(
+                model_response,
+                has_structured_output=has_structured_output,
+                repaired_messages=messages if messages != state["messages"] else None,
+            )
 
         result = wrap_model_call_handler(request, _execute_model_sync)
-        return _build_commands(result.model_response, result.commands)
+        return _build_commands(
+            result.model_response,
+            result.commands,
+            has_structured_output=has_structured_output,
+            repaired_messages=messages if messages != state["messages"] else None,
+        )
 
     async def _execute_model_async(request: ModelRequest[ContextT]) -> ModelResponse:
         """Execute model asynchronously and return response.
@@ -1364,23 +1590,34 @@ def create_agent(
 
     async def amodel_node(state: AgentState[Any], runtime: Runtime[ContextT]) -> list[Command[Any]]:
         """Async model request handler with sequential middleware processing."""
+        messages = _patch_invalid_tool_calls(state["messages"])
         request = ModelRequest(
             model=model,
             tools=default_tools,
             system_message=system_message,
             response_format=initial_response_format,
-            messages=state["messages"],
+            messages=messages,
             tool_choice=None,
             state=state,
             runtime=runtime,
         )
 
+        has_structured_output = initial_response_format is not None
         if awrap_model_call_handler is None:
             model_response = await _execute_model_async(request)
-            return _build_commands(model_response)
+            return _build_commands(
+                model_response,
+                has_structured_output=has_structured_output,
+                repaired_messages=messages if messages != state["messages"] else None,
+            )
 
         result = await awrap_model_call_handler(request, _execute_model_async)
-        return _build_commands(result.model_response, result.commands)
+        return _build_commands(
+            result.model_response,
+            result.commands,
+            has_structured_output=has_structured_output,
+            repaired_messages=messages if messages != state["messages"] else None,
+        )
 
     # Use sync or async based on model capabilities
     graph.add_node("model", RunnableCallable(model_node, amodel_node, trace=False))
@@ -1409,7 +1646,10 @@ def create_agent(
             )
             before_agent_node = RunnableCallable(sync_before_agent, async_before_agent, trace=False)
             graph.add_node(
-                f"{m.name}.before_agent", before_agent_node, input_schema=resolved_state_schema
+                f"{m.name}.before_agent",
+                before_agent_node,
+                input_schema=resolved_state_schema,
+                trace_policy=_node_trace_policy(m.trace_policy),
             )
 
         if (
@@ -1430,7 +1670,10 @@ def create_agent(
             )
             before_node = RunnableCallable(sync_before, async_before, trace=False)
             graph.add_node(
-                f"{m.name}.before_model", before_node, input_schema=resolved_state_schema
+                f"{m.name}.before_model",
+                before_node,
+                input_schema=resolved_state_schema,
+                trace_policy=_node_trace_policy(m.trace_policy),
             )
 
         if (
@@ -1450,7 +1693,12 @@ def create_agent(
                 else None
             )
             after_node = RunnableCallable(sync_after, async_after, trace=False)
-            graph.add_node(f"{m.name}.after_model", after_node, input_schema=resolved_state_schema)
+            graph.add_node(
+                f"{m.name}.after_model",
+                after_node,
+                input_schema=resolved_state_schema,
+                trace_policy=_node_trace_policy(m.trace_policy),
+            )
 
         if (
             m.__class__.after_agent is not AgentMiddleware.after_agent
@@ -1470,7 +1718,10 @@ def create_agent(
             )
             after_agent_node = RunnableCallable(sync_after_agent, async_after_agent, trace=False)
             graph.add_node(
-                f"{m.name}.after_agent", after_agent_node, input_schema=resolved_state_schema
+                f"{m.name}.after_agent",
+                after_agent_node,
+                input_schema=resolved_state_schema,
+                trace_policy=_node_trace_policy(m.trace_policy),
             )
 
     # Determine the entry node (runs once at start): before_agent -> before_model -> model
@@ -1527,14 +1778,10 @@ def create_agent(
             tools_to_model_destinations,
         )
 
-        # base destinations are tools and exit_node
-        # we add the loop_entry node to edge destinations if:
-        # - there is an after model hook(s) -- allows jump_to to model
-        #   potentially artificially injected tool messages, ex HITL
-        # - there is a response format -- to allow for jumping to model to handle
-        #   regenerating structured output tool calls
+        # Include loop_entry_node when middleware can inject synthetic tool
+        # messages, or when structured output or after-model hooks can reroute there.
         model_to_tools_destinations = ["tools", exit_node]
-        if response_format or loop_exit_node != "model":
+        if response_format or loop_exit_node != "model" or middleware_w_wrap_model_call:
             model_to_tools_destinations.append(loop_entry_node)
 
         graph.add_conditional_edges(
@@ -1556,6 +1803,7 @@ def create_agent(
                 _make_model_to_model_edge(
                     model_destination=loop_entry_node,
                     end_destination=exit_node,
+                    structured_output_tools=structured_output_tools,
                 ),
                 trace=False,
             ),
@@ -1573,6 +1821,7 @@ def create_agent(
             model_destination=loop_entry_node,
             end_destination=exit_node,
             can_jump_to=_get_can_jump_to(middleware_w_after_model[0], "after_model"),
+            structured_output_tools=structured_output_tools,
         )
 
     # Add before_agent middleware edges
@@ -1585,6 +1834,7 @@ def create_agent(
                 model_destination=loop_entry_node,
                 end_destination=exit_node,
                 can_jump_to=_get_can_jump_to(m1, "before_agent"),
+                structured_output_tools=structured_output_tools,
             )
         # Connect last before_agent to loop_entry_node (before_model or model)
         _add_middleware_edge(
@@ -1594,6 +1844,7 @@ def create_agent(
             model_destination=loop_entry_node,
             end_destination=exit_node,
             can_jump_to=_get_can_jump_to(middleware_w_before_agent[-1], "before_agent"),
+            structured_output_tools=structured_output_tools,
         )
 
     # Add before_model middleware edges
@@ -1606,6 +1857,7 @@ def create_agent(
                 model_destination=loop_entry_node,
                 end_destination=exit_node,
                 can_jump_to=_get_can_jump_to(m1, "before_model"),
+                structured_output_tools=structured_output_tools,
             )
         # Go directly to model after the last before_model
         _add_middleware_edge(
@@ -1615,6 +1867,7 @@ def create_agent(
             model_destination=loop_entry_node,
             end_destination=exit_node,
             can_jump_to=_get_can_jump_to(middleware_w_before_model[-1], "before_model"),
+            structured_output_tools=structured_output_tools,
         )
 
     # Add after_model middleware edges
@@ -1630,6 +1883,7 @@ def create_agent(
                 model_destination=loop_entry_node,
                 end_destination=exit_node,
                 can_jump_to=_get_can_jump_to(m1, "after_model"),
+                structured_output_tools=structured_output_tools,
             )
         # Note: Connection from after_model to after_agent/END is handled above
         # in the conditional edges section
@@ -1647,6 +1901,7 @@ def create_agent(
                 model_destination=loop_entry_node,
                 end_destination=exit_node,
                 can_jump_to=_get_can_jump_to(m1, "after_agent"),
+                structured_output_tools=structured_output_tools,
             )
 
         # Connect the last after_agent to END
@@ -1657,6 +1912,7 @@ def create_agent(
             model_destination=loop_entry_node,
             end_destination=exit_node,
             can_jump_to=_get_can_jump_to(middleware_w_after_agent[0], "after_agent"),
+            structured_output_tools=structured_output_tools,
         )
 
     # Set recursion limit to 9_999
@@ -1667,6 +1923,7 @@ def create_agent(
         config["metadata"]["lc_agent_name"] = name
 
     middleware_transformers = [t for m in middleware for t in getattr(m, "transformers", ())]
+    _warn_deprecated_transformers(middleware, transformers)
 
     return graph.compile(
         checkpointer=checkpointer,
@@ -1676,27 +1933,137 @@ def create_agent(
         debug=debug,
         name=name,
         cache=cache,
-        transformers=[
-            ToolCallTransformer,
-            SubagentTransformer,
-            *middleware_transformers,
-            *(transformers or ()),
-        ],
+        transformers=_dedupe_transformers(
+            [
+                ToolCallTransformer,
+                SubagentTransformer,
+                *middleware_transformers,
+                *(transformers or ()),
+            ]
+        ),
     ).with_config(config)
+
+
+_TRANSFORMERS_ADVICE = (
+    "Stream transformers only apply to event streaming "
+    '(`stream_events(version="v3")`), which is deprecated. To stream custom data, '
+    "write it with `langgraph.config.get_stream_writer()` and read it with "
+    '`stream_mode="custom"`. Migration guide: '
+    "https://docs.langchain.com/oss/python/migrate/event-streaming"
+)
+
+
+def _is_langchain_transformer(factory: TransformerFactory) -> bool:
+    """Whether `factory` is a stream transformer that langchain's own middleware installs.
+
+    `InternalCallTransformer` doesn't count: no langchain middleware registers it,
+    so a middleware that does is from outside langchain.
+    """
+    while isinstance(factory, functools.partial):
+        factory = factory.func
+    module = getattr(factory, "__module__", None) or ""
+    return factory is not InternalCallTransformer and module.partition(".")[0] == "langchain"
+
+
+def _warn_deprecated_transformers(
+    middleware: Sequence[AgentMiddleware[Any, Any]],
+    transformers: Sequence[TransformerFactory] | None,
+) -> None:
+    if transformers is not None:
+        warn_deprecated(
+            since="1.7.0",
+            removal="2.0.0",
+            message=(
+                "The `transformers` argument of `create_agent` was deprecated in langchain "
+                f"1.7.0 and will be removed in 2.0.0. {_TRANSFORMERS_ADVICE}"
+            ),
+            stacklevel=4,
+        )
+    declaring = dict.fromkeys(
+        type(m).__name__
+        for m in middleware
+        if not all(map(_is_langchain_transformer, getattr(m, "transformers", ())))
+    )
+    if declaring:
+        names = ", ".join(f"`{name}`" for name in declaring)
+        warn_deprecated(
+            since="1.7.0",
+            removal="2.0.0",
+            message=(
+                f"`AgentMiddleware.transformers` (declared by {names}) was deprecated in "
+                f"langchain 1.7.0 and will be removed in 2.0.0. {_TRANSFORMERS_ADVICE}"
+            ),
+            stacklevel=4,
+        )
+
+
+def _dedupe_transformers(
+    factories: Iterable[TransformerFactory],
+) -> list[TransformerFactory]:
+    """Order-preserving de-dup of transformer factories, by identity.
+
+    `AgentMiddleware.transformers` accepts any scope-aware callable, and
+    callables aren't required to be hashable (e.g. a dataclass-based factory
+    with `__hash__ = None`), so this can't use a `set`/`dict` keyed on the
+    factories themselves. Combining several middleware that each declare the
+    same shared transformer class (e.g. `InternalCallTransformer`) would
+    otherwise register it once per middleware.
+
+    Args:
+        factories: Transformer factories to de-dup, in registration order.
+
+    Returns:
+        The same factories with exact repeats (by `is`) removed, order kept.
+    """
+    seen_ids: set[int] = set()
+    deduped: list[TransformerFactory] = []
+    for factory in factories:
+        if id(factory) not in seen_ids:
+            seen_ids.add(id(factory))
+            deduped.append(factory)
+    return deduped
 
 
 def _resolve_jump(
     jump_to: JumpTo | None,
     *,
+    state: dict[str, Any],
     model_destination: str,
     end_destination: str,
-) -> str | None:
+    structured_output_tools: dict[str, OutputToolBinding[Any]],
+) -> str | list[Send] | None:
+    """Resolve a middleware `jump_to` directive to a graph destination.
+
+    A jump to `tools` dispatches one task per pending tool call, exactly like the
+    default model-to-tools edge, so a tool call that was already answered (for example
+    one rejected through `HumanInTheLoopMiddleware`) is never executed again, and an
+    `interrupt()` raised inside a tool gets its own interrupt ID. With nothing pending
+    there is nothing to jump to, so the caller falls back to its default routing.
+
+    Args:
+        jump_to: The destination requested by a middleware hook, if any.
+        state: The current agent state.
+        model_destination: The destination for a jump to the model.
+        end_destination: The destination for a jump to the end.
+        structured_output_tools: Structured output tools, which a jump to `tools` never
+            dispatches because the model node already handled them.
+
+    Returns:
+        The destination for the jump, or `None` when no jump was requested or a jump to
+        `tools` has nothing to dispatch.
+    """
     if jump_to == "model":
         return model_destination
     if jump_to == "end":
         return end_destination
     if jump_to == "tools":
-        return "tools"
+        last_ai_message, tool_messages = _fetch_last_ai_and_tool_messages(state["messages"])
+        if last_ai_message is None:
+            return None
+        return (
+            _pending_tool_call_sends(last_ai_message, tool_messages, structured_output_tools)
+            or None
+        )
     return None
 
 
@@ -1721,6 +2088,40 @@ def _fetch_last_ai_and_tool_messages(
     return None, []
 
 
+def _pending_tool_call_sends(
+    last_ai_message: AIMessage,
+    tool_messages: list[ToolMessage],
+    structured_output_tools: dict[str, OutputToolBinding[Any]],
+) -> list[Send]:
+    """Build one `Send` to the tools node per tool call that still has to run.
+
+    This is the single filter in front of the tools node: every route into it, the
+    default model-to-tools edge and any middleware `jump_to="tools"`, must go through
+    it. A tool call is pending when no `ToolMessage` answers it yet, so calls that were
+    already answered (for example rejected or responded to by
+    `HumanInTheLoopMiddleware`) and structured output tool calls (handled by the model
+    node) are never sent to the tools node.
+
+    Each pending call runs as its own task. The tools node hydrates `ToolRuntime.state`
+    from channels at execution time, so the full state is not inlined into each `Send`.
+
+    Args:
+        last_ai_message: The last `AIMessage`, whose tool calls are candidates.
+        tool_messages: The `ToolMessage`s that follow `last_ai_message`.
+        structured_output_tools: Structured output tools, which never run in the tools
+            node.
+
+    Returns:
+        A `Send` per pending tool call, in the order the model emitted them.
+    """
+    answered_ids = {m.tool_call_id for m in tool_messages}
+    return [
+        Send("tools", [tool_call])
+        for tool_call in last_ai_message.tool_calls
+        if tool_call["id"] not in answered_ids and tool_call["name"] not in structured_output_tools
+    ]
+
+
 def _make_model_to_tools_edge(
     *,
     model_destination: str,
@@ -1730,13 +2131,18 @@ def _make_model_to_tools_edge(
     def model_to_tools(
         state: dict[str, Any],
     ) -> str | list[Send] | None:
-        # 1. If there's an explicit jump_to in the state, use it
+        # 1. If there's an explicit jump_to in the state, use it. A jump to `tools` with
+        # nothing left to dispatch has no effect, so the routing below applies instead.
         if jump_to := state.get("jump_to"):
-            return _resolve_jump(
+            destination = _resolve_jump(
                 jump_to,
+                state=state,
                 model_destination=model_destination,
                 end_destination=end_destination,
+                structured_output_tools=structured_output_tools,
             )
+            if destination is not None:
+                return destination
 
         last_ai_message, tool_messages = _fetch_last_ai_and_tool_messages(state["messages"])
 
@@ -1744,28 +2150,19 @@ def _make_model_to_tools_edge(
         if last_ai_message is None:
             return end_destination
 
-        tool_message_ids = [m.tool_call_id for m in tool_messages]
-
         # 3. If the model hasn't called any tools, exit the loop
         # this is the classic exit condition for an agent loop
         if len(last_ai_message.tool_calls) == 0:
             return end_destination
 
-        pending_tool_calls = [
-            c
-            for c in last_ai_message.tool_calls
-            if c["id"] not in tool_message_ids and c["name"] not in structured_output_tools
-        ]
+        # 4. If there are pending tool calls, send each one to the tool node as its own task
+        if pending_sends := _pending_tool_call_sends(
+            last_ai_message, tool_messages, structured_output_tools
+        ):
+            return pending_sends
 
-        # 4. If there are pending tool calls, jump to the tool node.
-        # The tool node hydrates ToolRuntime.state from channels via
-        # CONFIG_KEY_READ at execution time, so we no longer inline the
-        # full state into each Send (previously O(N^2) in TASKS writes).
-        if pending_tool_calls:
-            return [Send("tools", [tool_call]) for tool_call in pending_tool_calls]
-
-        # 5. If there is a structured response, exit the loop
-        if "structured_response" in state:
+        # 5. If a fresh structured response was produced this call, exit the loop
+        if state.get("structured_response") is not None:
             return end_destination
 
         # 6. AIMessage has tool calls, but there are no pending tool calls which suggests
@@ -1779,20 +2176,25 @@ def _make_model_to_model_edge(
     *,
     model_destination: str,
     end_destination: str,
+    structured_output_tools: dict[str, OutputToolBinding[Any]],
 ) -> Callable[[dict[str, Any]], str | list[Send] | None]:
     def model_to_model(
         state: dict[str, Any],
     ) -> str | list[Send] | None:
-        # 1. Priority: Check for explicit jump_to directive from middleware
-        if jump_to := state.get("jump_to"):
+        # 1. Priority: Check for explicit jump_to directive from middleware. This graph
+        # has no tools node, so a jump to `tools` has nothing to dispatch and the
+        # routing below applies instead.
+        if (jump_to := state.get("jump_to")) and jump_to != "tools":
             return _resolve_jump(
                 jump_to,
+                state=state,
                 model_destination=model_destination,
                 end_destination=end_destination,
+                structured_output_tools=structured_output_tools,
             )
 
-        # 2. Exit condition: A structured response was generated
-        if "structured_response" in state:
+        # 2. Exit condition: a fresh structured response was generated this call
+        if state.get("structured_response") is not None:
             return end_destination
 
         # 3. Default: Continue the loop, there may have been an issue with structured
@@ -1818,16 +2220,22 @@ def _make_tools_to_model_edge(
 
         # 2. Exit condition: All executed tools have return_direct=True
         # Filter to only client-side tools (provider tools are not in tool_node)
-        client_side_tool_calls = [
-            c for c in last_ai_message.tool_calls if c["name"] in tool_node.tools_by_name
+        # Prefer tool name from ToolMessage due to redirects (e.g., from HITL)
+        executed_by_id = {
+            t.tool_call_id: t.name for t in tool_messages if t.name in tool_node.tools_by_name
+        }
+        executed_names = [
+            name
+            for c in last_ai_message.tool_calls
+            if (name := executed_by_id.get(c["id"] or "", c["name"])) in tool_node.tools_by_name
         ]
-        if client_side_tool_calls and all(
-            tool_node.tools_by_name[c["name"]].return_direct for c in client_side_tool_calls
+        if executed_names and all(
+            tool_node.tools_by_name[name].return_direct for name in executed_names
         ):
             return end_destination
 
         # 3. Exit condition: A structured output tool was executed
-        if any(t.name in structured_output_tools for t in tool_messages):
+        if any(t.name in structured_output_tools and t.status != "error" for t in tool_messages):
             return end_destination
 
         # 4. Default: Continue the loop
@@ -1840,7 +2248,7 @@ def _make_tools_to_model_edge(
 
 def _add_middleware_edge(
     graph: StateGraph[
-        AgentState[ResponseT], ContextT, _InputAgentState, _OutputAgentState[ResponseT]
+        AgentState[ResponseT], ContextT, InputAgentState, OutputAgentState[ResponseT]
     ],
     *,
     name: str,
@@ -1848,6 +2256,7 @@ def _add_middleware_edge(
     model_destination: str,
     end_destination: str,
     can_jump_to: list[JumpTo] | None,
+    structured_output_tools: dict[str, OutputToolBinding[Any]],
 ) -> None:
     """Add an edge to the graph for a middleware node.
 
@@ -1858,15 +2267,21 @@ def _add_middleware_edge(
         model_destination: The destination for the edge to the model.
         end_destination: The destination for the edge to the end.
         can_jump_to: The conditionally jumpable destinations for the edge.
+        structured_output_tools: Structured output tools, which a jump to `tools` never
+            dispatches.
     """
     if can_jump_to:
 
-        def jump_edge(state: dict[str, Any]) -> str:
+        def jump_edge(state: dict[str, Any]) -> str | list[Send]:
+            # A jump to `tools` with nothing left to dispatch has no effect, so the edge
+            # continues to its default destination.
             return (
                 _resolve_jump(
                     state.get("jump_to"),
+                    state=state,
                     model_destination=model_destination,
                     end_destination=end_destination,
+                    structured_output_tools=structured_output_tools,
                 )
                 or default_destination
             )

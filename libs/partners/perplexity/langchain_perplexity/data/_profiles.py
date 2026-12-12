@@ -18,7 +18,8 @@ from typing import Any
 _PROFILES: dict[str, dict[str, Any]] = {
     "sonar": {
         "name": "Sonar",
-        "release_date": "2024-01-01",
+        "status": "deprecated",
+        "release_date": "2025-01-21",
         "last_updated": "2025-09-01",
         "open_weights": False,
         "max_input_tokens": 128000,
@@ -38,13 +39,14 @@ _PROFILES: dict[str, dict[str, Any]] = {
     },
     "sonar-deep-research": {
         "name": "Perplexity Sonar Deep Research",
+        "status": "deprecated",
         "release_date": "2025-02-01",
         "last_updated": "2025-09-01",
         "open_weights": False,
         "max_input_tokens": 128000,
-        "max_output_tokens": 8192,
+        "max_output_tokens": 32768,
         "text_inputs": True,
-        "image_inputs": True,
+        "image_inputs": False,
         "audio_inputs": False,
         "video_inputs": False,
         "text_outputs": True,
@@ -58,7 +60,8 @@ _PROFILES: dict[str, dict[str, Any]] = {
     },
     "sonar-pro": {
         "name": "Sonar Pro",
-        "release_date": "2024-01-01",
+        "status": "deprecated",
+        "release_date": "2025-01-21",
         "last_updated": "2025-09-01",
         "open_weights": False,
         "max_input_tokens": 200000,
@@ -78,6 +81,7 @@ _PROFILES: dict[str, dict[str, Any]] = {
     },
     "sonar-reasoning-pro": {
         "name": "Sonar Reasoning Pro",
+        "status": "deprecated",
         "release_date": "2024-01-01",
         "last_updated": "2025-09-01",
         "open_weights": False,

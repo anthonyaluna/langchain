@@ -9,6 +9,8 @@ from pydantic import SecretStr
 
 from langchain_classic.chat_models.base import __all__, init_chat_model
 
+OPENAI_TEST_MODEL = "gpt-5.5"
+
 EXPECTED_ALL = [
     "BaseChatModel",
     "SimpleChatModel",
@@ -31,7 +33,7 @@ def test_all_imports() -> None:
 @pytest.mark.parametrize(
     ("model_name", "model_provider"),
     [
-        ("gpt-4o", "openai"),
+        (OPENAI_TEST_MODEL, "openai"),
         ("claude-opus-4-1", "anthropic"),
         ("accounts/fireworks/models/mixtral-8x7b-instruct", "fireworks"),
         ("mixtral-8x7b-32768", "groq"),
@@ -85,7 +87,7 @@ def test_configurable() -> None:
     model.get_num_tokens("hello")  # AttributeError!
 
     # This works - provides model at runtime
-    response = model.invoke("Hello", config={"configurable": {"model": "gpt-4o"}})
+    response = model.invoke("Hello", config={"configurable": {"model": "gpt-5.5"}})
     ```
     """
     model = init_chat_model()
@@ -119,57 +121,18 @@ def test_configurable() -> None:
     # Can iteratively call declarative methods.
     model_with_config = model_with_tools.with_config(
         RunnableConfig(tags=["foo"]),
-        configurable={"model": "gpt-4o"},
+        configurable={"model": OPENAI_TEST_MODEL},
     )
-    assert model_with_config.model_name == "gpt-4o"  # type: ignore[attr-defined]
+    assert model_with_config.model_name == OPENAI_TEST_MODEL  # type: ignore[attr-defined]
 
     for method in ("get_num_tokens", "get_num_tokens_from_messages"):
         assert hasattr(model_with_config, method)
 
+    from langchain_openai import ChatOpenAI
+
     assert model_with_config.model_dump() == {  # type: ignore[attr-defined]
         "name": None,
-        "bound": {
-            "name": None,
-            "disable_streaming": False,
-            "disabled_params": None,
-            "model_name": "gpt-4o",
-            "temperature": None,
-            "model_kwargs": {},
-            "openai_api_key": SecretStr("foo"),
-            "openai_api_base": None,
-            "openai_organization": None,
-            "openai_proxy": None,
-            "output_version": None,
-            "request_timeout": None,
-            "max_retries": None,
-            "presence_penalty": None,
-            "reasoning": None,
-            "reasoning_effort": None,
-            "verbosity": None,
-            "frequency_penalty": None,
-            "context_management": None,
-            "include": None,
-            "seed": None,
-            "service_tier": None,
-            "logprobs": None,
-            "top_logprobs": None,
-            "logit_bias": None,
-            "streaming": False,
-            "n": None,
-            "top_p": None,
-            "truncation": None,
-            "max_tokens": None,
-            "tiktoken_model_name": None,
-            "default_headers": None,
-            "default_query": None,
-            "stop": None,
-            "store": None,
-            "extra_body": None,
-            "include_response_headers": False,
-            "stream_usage": True,
-            "use_previous_response_id": False,
-            "use_responses_api": None,
-        },
+        "bound": ChatOpenAI(model=OPENAI_TEST_MODEL).model_dump(),
         "kwargs": {
             "tools": [
                 {
@@ -204,9 +167,9 @@ def test_configurable_with_default() -> None:
     Example:
     ```python
     # This creates a configurable model with default parameters (model)
-    model = init_chat_model("gpt-4o", configurable_fields="any", config_prefix="bar")
+    model = init_chat_model("gpt-5.5", configurable_fields="any", config_prefix="bar")
 
-    # This works immediately - uses default gpt-4o
+    # This works immediately - uses default gpt-5.5
     tokens = model.get_num_tokens("hello")
 
     # This also works - switches to Claude at runtime
@@ -216,7 +179,9 @@ def test_configurable_with_default() -> None:
     )
     ```
     """
-    model = init_chat_model("gpt-4o", configurable_fields="any", config_prefix="bar")
+    model = init_chat_model(
+        OPENAI_TEST_MODEL, configurable_fields="any", config_prefix="bar"
+    )
     for method in (
         "invoke",
         "ainvoke",
@@ -234,7 +199,7 @@ def test_configurable_with_default() -> None:
     for method in ("get_num_tokens", "get_num_tokens_from_messages", "dict"):
         assert hasattr(model, method)
 
-    assert model.model_name == "gpt-4o"
+    assert model.model_name == OPENAI_TEST_MODEL
 
     model_with_tools = model.bind_tools(
         [{"name": "foo", "description": "foo", "parameters": {}}],
@@ -242,22 +207,23 @@ def test_configurable_with_default() -> None:
 
     model_with_config = model_with_tools.with_config(
         RunnableConfig(tags=["foo"]),
-        configurable={"bar_model": "claude-sonnet-4-5-20250929"},
+        configurable={"bar_model": "claude-sonnet-5-5", "bar_max_tokens": 64000},
     )
 
-    assert model_with_config.model == "claude-sonnet-4-5-20250929"  # type: ignore[attr-defined]
+    assert model_with_config.model == "claude-sonnet-5-5"  # type: ignore[attr-defined]
 
     assert model_with_config.model_dump() == {  # type: ignore[attr-defined]
         "name": None,
         "bound": {
             "name": None,
             "disable_streaming": False,
-            "model": "claude-sonnet-4-5-20250929",
+            "require_finish_signal": None,
+            "model": "claude-sonnet-5-5",
             "mcp_servers": None,
             "max_tokens": 64000,
             "temperature": None,
             "thinking": None,
-            "effort": None,
+            "reasoning_effort": None,
             "top_k": None,
             "top_p": None,
             "default_request_timeout": None,
@@ -266,12 +232,15 @@ def test_configurable_with_default() -> None:
             "anthropic_api_url": "https://api.anthropic.com",
             "anthropic_proxy": None,
             "context_management": None,
+            "container": None,
             "anthropic_api_key": SecretStr("bar"),
+            "anthropic_auth_token": None,
             "betas": None,
             "default_headers": None,
             "model_kwargs": {},
             "reuse_last_container": None,
             "inference_geo": None,
+            "user_profile_id": None,
             "streaming": False,
             "stream_usage": True,
             "output_version": None,

@@ -26,6 +26,12 @@ if TYPE_CHECKING:
     from langchain_core.messages import BaseMessage
 
 
+pytestmark = pytest.mark.filterwarnings(
+    r'ignore:Calling `a?stream_events\(version="v3"\)` on a chat model is deprecated'
+    ":langchain_core._api.deprecation.LangChainDeprecationWarning"
+)
+
+
 class _ScriptedChunkModel(BaseChatModel):
     """Fake chat model that streams a fixed, pre-built sequence of chunks.
 
@@ -46,7 +52,7 @@ class _ScriptedChunkModel(BaseChatModel):
     def _merged(self) -> AIMessageChunk:
         merged = self.scripted_chunks[0]
         for c in self.scripted_chunks[1:]:
-            merged = merged + c
+            merged += c
         return merged
 
     @override
@@ -117,7 +123,7 @@ def _collect_v1_message(model: BaseChatModel, input_text: str) -> AIMessage:
         raise RuntimeError(msg)
     merged = chunks[0]
     for c in chunks[1:]:
-        merged = merged + c
+        merged += c
     return AIMessage(
         content=merged.content,
         id=merged.id,

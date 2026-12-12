@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import json
-import sys
 import threading
 import uuid
 from inspect import isasyncgenfunction
@@ -196,9 +195,6 @@ def test_config_traceable_handoff() -> None:
     assert "such-a-tag" in name_to_body["my_parent_function"]["tags"]
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11), reason="Asyncio context vars require Python 3.11+"
-)
 async def test_config_traceable_async_handoff() -> None:
     tracer = _create_tracer_with_mocked_client()
 
@@ -309,7 +305,7 @@ class TestRunnableSequenceParallelTraceNesting:
         other_thing: Callable[
             [int], Generator[int, None, None] | AsyncGenerator[int, None]
         ],
-    ) -> RunnableLambda:
+    ) -> RunnableLambda[int, int]:
         @RunnableLambda
         def my_child_function(a: int) -> int:
             return a + 2
@@ -421,7 +417,8 @@ class TestRunnableSequenceParallelTraceNesting:
         ids=["invoke", "stream", "batch"],
     )
     def test_sync(
-        self, method: Callable[[RunnableLambda, list[BaseCallbackHandler]], int]
+        self,
+        method: Callable[[RunnableLambda[int, int], list[BaseCallbackHandler]], int],
     ) -> None:
         def other_thing(_: int) -> Generator[int, None, None]:
             yield 1
@@ -451,14 +448,12 @@ class TestRunnableSequenceParallelTraceNesting:
     ) -> int:
         return (await parent.abatch([1], {"callbacks": cb}))[0]
 
-    @pytest.mark.skipif(
-        sys.version_info < (3, 11), reason="Asyncio context vars require Python 3.11+"
-    )
     @pytest.mark.parametrize("method", [ainvoke, astream, abatch])
     async def test_async(
         self,
         method: Callable[
-            [RunnableLambda, list[BaseCallbackHandler]], Coroutine[Any, Any, int]
+            [RunnableLambda[int, int], list[BaseCallbackHandler]],
+            Coroutine[Any, Any, int],
         ],
     ) -> None:
         async def other_thing(_: int) -> AsyncGenerator[int, None]:
@@ -609,7 +604,7 @@ def test_traceable_parent_run_map_cleanup_with_sibling_children() -> None:
     with tracing_context(client=tracer.client, enabled=True):
 
         @traceable
-        def parent(x: dict) -> Any:
+        def parent(x: dict[str, Any]) -> Any:
             return chain.invoke(x, config={"callbacks": [tracer]})
 
         result = parent({"input": "hello"})
@@ -917,9 +912,6 @@ def test_inheritable_metadata_parallel_children_keep_tenant_isolation() -> None:
     assert all(len(trace_posts) == 3 for trace_posts in posts_by_trace.values())
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11), reason="Asyncio context vars require Python 3.11+"
-)
 async def test_langsmith_inheritable_metadata_mixed_sync_async_managers_isolated() -> (
     None
 ):

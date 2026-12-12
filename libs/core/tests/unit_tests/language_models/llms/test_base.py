@@ -1,9 +1,11 @@
+import warnings
 from collections.abc import AsyncIterator, Iterator
-from typing import Any
+from typing import Any, get_type_hints
 
 import pytest
 from typing_extensions import override
 
+from langchain_core._api import LangChainDeprecationWarning
 from langchain_core.callbacks import (
     AsyncCallbackManagerForLLMRun,
     CallbackManagerForLLMRun,
@@ -14,6 +16,7 @@ from langchain_core.language_models import (
     FakeListLLM,
 )
 from langchain_core.language_models._utils import _filter_invocation_params_for_tracing
+from langchain_core.messages import HumanMessage
 from langchain_core.outputs import Generation, GenerationChunk, LLMResult
 from langchain_core.tracers.context import collect_runs
 from tests.unit_tests.fake.callbacks import (
@@ -21,6 +24,41 @@ from tests.unit_tests.fake.callbacks import (
     FakeAsyncCallbackHandler,
     FakeCallbackHandler,
 )
+
+
+def test_asdict_replaces_deprecated_dict() -> None:
+    llm = FakeListLLM(responses=["foo"])
+
+    expected = {"responses": ["foo"], "_type": "fake-list"}
+    assert llm.asdict() == expected
+    with pytest.warns(LangChainDeprecationWarning, match="asdict"):
+        assert llm.dict() == expected
+
+
+def test_base_llm_type_hints_resolve() -> None:
+    assert get_type_hints(BaseLLM.asdict)["return"] == dict[str, Any]
+
+
+def test_invoke_preserves_deprecated_dict_override() -> None:
+    """Invoking should preserve `dict()` overrides until `dict()` is removed."""
+
+    class CustomDictLLM(FakeListLLM):
+        @override
+        def dict(self, **kwargs: Any) -> dict[str, Any]:
+            data = super().dict(**kwargs)
+            data["custom_trace_param"] = "custom"
+            return data
+
+    llm = CustomDictLLM(responses=["foo"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", LangChainDeprecationWarning)
+        with collect_runs() as cb:
+            assert llm.invoke("hello") == "foo"
+
+    assert cb.traced_runs[0].extra is not None
+    assert cb.traced_runs[0].extra["invocation_params"]["custom_trace_param"] == (
+        "custom"
+    )
 
 
 def test_batch() -> None:
@@ -376,3 +414,12 @@ async def test_llm_invocation_params_filtered_in_stream() -> None:
         run = cb.traced_runs[0]
         # Verify the run was traced
         assert run.extra is not None
+
+
+def test_llm_invoke_accepts_single_message() -> None:
+    llm = FakeListLLM(responses=["ok"])
+
+    assert llm._convert_input(HumanMessage(content="hello")).to_string() == (
+        "Human: hello"
+    )
+    assert llm.invoke(HumanMessage(content="hello")) == "ok"

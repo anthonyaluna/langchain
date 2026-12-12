@@ -8,13 +8,6 @@ from typing_extensions import override
 
 from langchain_text_splitters.base import TextSplitter
 
-try:
-    import nltk
-
-    _HAS_NLTK = True
-except ImportError:
-    _HAS_NLTK = False
-
 
 class NLTKTextSplitter(TextSplitter):
     """Splitting text using NLTK package."""
@@ -41,32 +34,36 @@ class NLTKTextSplitter(TextSplitter):
         """
         super().__init__(**kwargs)
         self._separator = separator
-        self._language = language
-        self._use_span_tokenize = use_span_tokenize
-        if self._use_span_tokenize and self._separator:
+        if use_span_tokenize and self._separator:
             msg = "When use_span_tokenize is True, separator should be ''"
             raise ValueError(msg)
-        if not _HAS_NLTK:
+        try:
+            import nltk  # noqa: PLC0415
+        except ImportError as err:
             msg = "NLTK is not installed, please install it with `pip install nltk`."
-            raise ImportError(msg)
-        if self._use_span_tokenize:
-            self._tokenizer = nltk.tokenize._get_punkt_tokenizer(self._language)  # noqa: SLF001
-        else:
-            self._tokenizer = nltk.tokenize.sent_tokenize
+            raise ImportError(msg) from err
+
+        self._use_span_tokenize = use_span_tokenize
+        self._tokenizer = nltk.tokenize._get_punkt_tokenizer(language)  # noqa: SLF001
+
+    def _span_tokenize(self, text: str) -> list[str]:
+        spans = list(self._tokenizer.span_tokenize(text))
+        splits = []
+        for i, (start, end) in enumerate(spans):
+            if i > 0:
+                prev_end = spans[i - 1][1]
+                sentence = text[prev_end:start] + text[start:end]
+            else:
+                sentence = text[start:end]
+            splits.append(sentence)
+        return splits
 
     @override
     def split_text(self, text: str) -> list[str]:
         # First we naively split the large input into a bunch of smaller ones.
-        if self._use_span_tokenize:
-            spans = list(self._tokenizer.span_tokenize(text))
-            splits = []
-            for i, (start, end) in enumerate(spans):
-                if i > 0:
-                    prev_end = spans[i - 1][1]
-                    sentence = text[prev_end:start] + text[start:end]
-                else:
-                    sentence = text[start:end]
-                splits.append(sentence)
-        else:
-            splits = self._tokenizer(text, language=self._language)
+        splits = (
+            self._span_tokenize(text)
+            if self._use_span_tokenize
+            else self._tokenizer.tokenize(text)
+        )
         return self._merge_splits(splits, self._separator)

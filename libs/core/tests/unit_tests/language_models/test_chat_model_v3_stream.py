@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
+import warnings
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -17,6 +20,7 @@ from langchain_protocol.protocol import (
     UsageInfo,
 )
 
+from langchain_core._api import LangChainDeprecationWarning
 from langchain_core.caches import InMemoryCache
 from langchain_core.callbacks import AsyncCallbackHandler, BaseCallbackHandler
 from langchain_core.language_models.chat_model_stream import (
@@ -28,12 +32,24 @@ from langchain_core.language_models.fake_chat_models import FakeListChatModel
 from langchain_core.messages import AIMessageChunk
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_core.tracers._streaming import _V2StreamingCallbackHandler
+from langchain_core.utils._gateway import (
+    GATEWAY_METADATA_HEADER,
+    GATEWAY_METADATA_RESPONSE_KEY,
+)
+from tests.unit_tests.tracers.test_base_tracer import FakeTracer
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from langchain_core.callbacks import CallbackManagerForLLMRun
     from langchain_core.messages import BaseMessage
+    from langchain_core.runnables import RunnableConfig
+
+
+pytestmark = pytest.mark.filterwarnings(
+    r'ignore:Calling `a?stream_events\(version="v3"\)` on a chat model is deprecated'
+    ":langchain_core._api.deprecation.LangChainDeprecationWarning"
+)
 
 
 class _MalformedToolCallModel(BaseChatModel):
@@ -168,7 +184,8 @@ class TestChatModelStream:
 
     def test_finish(self) -> None:
         stream = ChatModelStream()
-        assert not stream.done
+        done = stream.done
+        assert not done
         usage = UsageInfo(input_tokens=10, output_tokens=5, total_tokens=15)
         stream._finish(MessageFinishData(event="message-finish", usage=usage))
         assert stream.done
@@ -853,8 +870,8 @@ class TestAsyncStreamAclose:
         stream = await model.astream_events("test", version="v3")
 
         # Pull the first delta so the producer enters the gated section.
-        aiter_ = stream.text.__aiter__()
-        first = await aiter_.__anext__()
+        aiter_ = aiter(stream.text)
+        first = await anext(aiter_)
         assert first == "first"
         assert stream._producer_task is not None
         assert not stream._producer_task.done()
@@ -869,8 +886,8 @@ class TestAsyncStreamAclose:
         gate = asyncio.Event()
         model = _GatedStreamModel(gate=gate)
         stream = await model.astream_events("test", version="v3")
-        aiter_ = stream.text.__aiter__()
-        await aiter_.__anext__()
+        aiter_ = aiter(stream.text)
+        await anext(aiter_)
 
         await stream.aclose()
         await stream.aclose()  # second call must not raise
@@ -883,8 +900,8 @@ class TestAsyncStreamAclose:
 
         async with stream as s:
             assert s is stream
-            aiter_ = stream.text.__aiter__()
-            await aiter_.__anext__()
+            aiter_ = aiter(stream.text)
+            await anext(aiter_)
 
         assert stream._producer_task is not None
         assert stream._producer_task.done()
@@ -906,8 +923,8 @@ class TestAsyncStreamAclose:
 
         # Prime the producer so it enters `_astream`'s forever-blocking
         # await.
-        aiter_ = stream.text.__aiter__()
-        await aiter_.__anext__()
+        aiter_ = aiter(stream.text)
+        await anext(aiter_)
 
         closer_returned_normally = False
 
@@ -1014,8 +1031,8 @@ class TestAsyncStreamAclose:
             "test", config={"callbacks": [handler]}, version="v3"
         )
 
-        aiter_ = stream.text.__aiter__()
-        await aiter_.__anext__()
+        aiter_ = aiter(stream.text)
+        await anext(aiter_)
 
         await stream.aclose()
 
@@ -1362,3 +1379,401 @@ class TestBedrockConverseToolCallArgs:
         ]
         assert len(text_blocks) == 1
         assert text_blocks[0]["text"] == "Hello Boston!"
+
+
+_ARGS_SLICES = ['{"path": ', '"a.py", ', '"content": ', '"hi"}']
+
+
+class _StreamingToolCallModel(BaseChatModel):
+    """Fake model that streams one tool call's args across several chunks."""
+
+    @property
+    def _llm_type(self) -> str:
+        return "streaming-tool-call-fake"
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        del messages, stop, run_manager, kwargs
+        raise NotImplementedError
+
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        del messages, stop, run_manager, kwargs
+        # Opener carries the id and name; the args follow in slices.
+        for i, part in enumerate(["", *_ARGS_SLICES]):
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {
+                            "name": "write_file" if i == 0 else None,
+                            "args": part,
+                            "id": "call_1" if i == 0 else None,
+                            "index": 0,
+                        }
+                    ],
+                )
+            )
+
+
+_TOOL_CALL_DELTAS = [
+    {
+        "type": "tool_call_chunk",
+        "id": "call_1",
+        "name": "write_file",
+        "args": args,
+        "index": 0,
+    }
+    for args in _ARGS_SLICES
+]
+
+
+class TestToolCallsYieldDeltas:
+    """`.tool_calls` yields args deltas, as the bridge emits them."""
+
+    def test_stream_events_v3_tool_calls_yield_deltas(self) -> None:
+        stream = _StreamingToolCallModel().stream_events("hi", version="v3")
+
+        assert list(stream.tool_calls) == _TOOL_CALL_DELTAS
+
+    @pytest.mark.asyncio
+    async def test_astream_events_v3_tool_calls_yield_deltas(self) -> None:
+        stream = await _StreamingToolCallModel().astream_events("hi", version="v3")
+
+        assert [d async for d in stream.tool_calls] == _TOOL_CALL_DELTAS
+
+    def test_replayed_events_carry_each_args_slice(self) -> None:
+        stream = _StreamingToolCallModel().stream_events("hi", version="v3")
+        assert stream.output.tool_calls[0]["args"] == {"path": "a.py", "content": "hi"}
+
+        replayed = [e["delta"] for e in stream if e["event"] == "content-block-delta"]
+
+        assert replayed == [
+            {"type": "tool-call-delta", "args": args} for args in _ARGS_SLICES
+        ]
+
+
+class _CachedUsageModel(BaseChatModel):
+    """Replays an Anthropic-shaped usage split across stream chunks.
+
+    Anthropic reports input tokens (with `input_token_details` carrying
+    `cache_read` / `cache_creation`) on the opening chunk and output
+    tokens on the terminal chunk; `input_tokens` already includes the
+    cached portions.
+    """
+
+    @property
+    def _llm_type(self) -> str:
+        return "cached-usage-fake"
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        del messages, stop, run_manager, kwargs
+        raise NotImplementedError
+
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        del messages, stop, run_manager, kwargs
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="Hello",
+                usage_metadata={
+                    "input_tokens": 100,
+                    "output_tokens": 0,
+                    "total_tokens": 100,
+                    "input_token_details": {"cache_read": 90, "cache_creation": 7},
+                },
+            )
+        )
+        yield ChatGenerationChunk(message=AIMessageChunk(content=" world"))
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="",
+                usage_metadata={
+                    "input_tokens": 0,
+                    "output_tokens": 5,
+                    "total_tokens": 5,
+                    "output_token_details": {"reasoning": 3},
+                },
+            )
+        )
+
+
+_EXPECTED_CACHED_USAGE = {
+    "input_tokens": 100,
+    "output_tokens": 5,
+    "total_tokens": 105,
+    "input_token_details": {"cache_read": 90, "cache_creation": 7},
+    "output_token_details": {"reasoning": 3},
+}
+
+
+class TestUsageTokenDetails:
+    """Regression: v3 streaming must not drop usage token detail dicts.
+
+    Providers fold cache reads/writes into `input_tokens` and break them
+    out in `input_token_details`; dropping the details makes tracers
+    (e.g. LangSmith) price every input token at the uncached rate.
+    """
+
+    def test_stream_events_v3_output_preserves_token_details(self) -> None:
+        model = _CachedUsageModel()
+        stream = model.stream_events("hi", version="v3")
+        for _ in stream:
+            pass
+        assert stream.output.usage_metadata == _EXPECTED_CACHED_USAGE
+
+    def test_stream_events_v3_on_llm_end_preserves_token_details(self) -> None:
+        end_usages: list[Any] = []
+
+        class RecordingHandler(BaseCallbackHandler):
+            def on_llm_end(self, response: Any, **_: Any) -> None:
+                end_usages.append(response.generations[0][0].message.usage_metadata)
+
+        model = _CachedUsageModel()
+        stream = model.stream_events(
+            "hi", config={"callbacks": [RecordingHandler()]}, version="v3"
+        )
+        for _ in stream:
+            pass
+        assert end_usages == [_EXPECTED_CACHED_USAGE]
+
+    @pytest.mark.asyncio
+    async def test_astream_events_v3_on_llm_end_preserves_token_details(self) -> None:
+        end_usages: list[Any] = []
+
+        class RecordingHandler(AsyncCallbackHandler):
+            async def on_llm_end(self, response: Any, **_: Any) -> None:
+                end_usages.append(response.generations[0][0].message.usage_metadata)
+
+        model = _CachedUsageModel()
+        stream = await model.astream_events(
+            "hi", config={"callbacks": [RecordingHandler()]}, version="v3"
+        )
+        async for _ in stream:
+            pass
+        # `on_llm_end` fires from the producer task; let it run to completion.
+        for _ in range(20):
+            if end_usages:
+                break
+            await asyncio.sleep(0)
+        assert end_usages == [_EXPECTED_CACHED_USAGE]
+
+
+class _GatewayModel(_MalformedToolCallModel):
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        del messages, stop, run_manager, kwargs
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(
+                content="", response_metadata={"model_name": "test"}
+            ),
+            generation_info={
+                GATEWAY_METADATA_RESPONSE_KEY: {
+                    "provider": "openai",
+                    "model": "resolved",
+                }
+            },
+        )
+        yield ChatGenerationChunk(
+            message=AIMessageChunk(content="OK"),
+            generation_info={"finish_reason": "stop"},
+        )
+
+
+def _assert_gateway_trace(tracer: FakeTracer) -> None:
+    metadata = tracer.runs[0].extra["metadata"]
+    assert metadata["ls_gateway_info"] == {"provider": "openai", "model": "resolved"}
+    assert metadata["ls_model_name"] == "resolved"
+    assert metadata["ls_provider"] == "openai"
+
+
+@pytest.mark.parametrize("invoke", [False, True])
+def test_v3_gateway_metadata_is_tracing_only(*, invoke: bool) -> None:
+    tracer = FakeTracer()
+    handler = _V2RecordingHandler()
+    model = _GatewayModel()
+    config: RunnableConfig = {"callbacks": [tracer, handler]}
+    if invoke:
+        message = model.invoke("hi", config=config)
+        events = handler.events
+    else:
+        stream = model.stream_events("hi", config=config, version="v3")
+        events = list(stream)
+        message = stream.output
+    assert GATEWAY_METADATA_RESPONSE_KEY not in message.response_metadata
+    assert message.response_metadata["finish_reason"] == "stop"
+    assert GATEWAY_METADATA_RESPONSE_KEY not in str(events)
+    _assert_gateway_trace(tracer)
+
+
+@pytest.mark.parametrize("invoke", [False, True])
+async def test_v3_gateway_metadata_is_tracing_only_async(*, invoke: bool) -> None:
+    tracer = FakeTracer()
+    handler = _AsyncV2RecordingHandler()
+    model = _GatewayModel()
+    config: RunnableConfig = {"callbacks": [tracer, handler]}
+    if invoke:
+        message = await model.ainvoke("hi", config=config)
+        events = handler.events
+    else:
+        stream = await model.astream_events("hi", config=config, version="v3")
+        events = [event async for event in stream]
+        message = await stream
+    assert GATEWAY_METADATA_RESPONSE_KEY not in message.response_metadata
+    assert message.response_metadata["finish_reason"] == "stop"
+    assert GATEWAY_METADATA_RESPONSE_KEY not in str(events)
+    _assert_gateway_trace(tracer)
+
+
+_GATEWAY_INFO = {"provider": "openai", "model": "resolved"}
+
+
+class _GatewayHTTPError(Exception):
+    """Provider error whose HTTP response carries gateway metadata."""
+
+    def __init__(self) -> None:
+        super().__init__("upstream 401")
+        self.response = SimpleNamespace(
+            headers={GATEWAY_METADATA_HEADER: json.dumps(_GATEWAY_INFO)},
+            status_code=401,
+        )
+
+
+class _FailingGatewayModel(_GatewayModel):
+    fail_mid_stream: bool = False
+
+    def _stream(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> Iterator[ChatGenerationChunk]:
+        if not self.fail_mid_stream:
+            raise _GatewayHTTPError
+        # Gateway metadata arrives on the first chunk, then the stream drops.
+        yield next(super()._stream(messages, stop, run_manager, **kwargs))
+        msg = "stream dropped"
+        raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize("fail_mid_stream", [False, True])
+def test_v3_gateway_metadata_traced_on_error(*, fail_mid_stream: bool) -> None:
+    tracer = FakeTracer()
+    model = _FailingGatewayModel(fail_mid_stream=fail_mid_stream)
+    stream = model.stream_events("hi", config={"callbacks": [tracer]}, version="v3")
+    with pytest.raises((_GatewayHTTPError, RuntimeError)):
+        list(stream)
+    assert tracer.runs[0].error
+    _assert_gateway_trace(tracer)
+
+
+@pytest.mark.parametrize("fail_mid_stream", [False, True])
+async def test_v3_gateway_metadata_traced_on_error_async(
+    *, fail_mid_stream: bool
+) -> None:
+    tracer = FakeTracer()
+    model = _FailingGatewayModel(fail_mid_stream=fail_mid_stream)
+    stream = await model.astream_events(
+        "hi", config={"callbacks": [tracer]}, version="v3"
+    )
+    with pytest.raises((_GatewayHTTPError, RuntimeError)):
+        async for _event in stream:
+            pass
+    # The consumer sees the error before the producer fires `on_llm_error`.
+    assert stream._producer_task is not None
+    await stream._producer_task
+    assert tracer.runs[0].error
+    _assert_gateway_trace(tracer)
+
+
+def test_stream_events_v3_warns_deprecated() -> None:
+    model = FakeListChatModel(responses=["hello"])
+    with pytest.warns(LangChainDeprecationWarning) as record:
+        stream = model.stream_events("hi", version="v3")
+    expected = (
+        'Calling `stream_events(version="v3")` on a chat model is deprecated and '
+        "will be removed in langchain-core 2.0.0. Use `stream()` instead. "
+        "Migration guide: https://docs.langchain.com/oss/python/migrate/event-streaming"
+    )
+    assert [str(warning.message) for warning in record] == [expected]
+    assert record[0].filename == __file__
+    assert stream.output.text == "hello"
+
+
+async def test_astream_events_v3_warns_deprecated() -> None:
+    model = FakeListChatModel(responses=["hello"])
+    with pytest.warns(LangChainDeprecationWarning) as record:
+        stream = await model.astream_events("hi", version="v3")
+    expected = (
+        'Calling `astream_events(version="v3")` on a chat model is deprecated and '
+        "will be removed in langchain-core 2.0.0. Use `astream()` instead. "
+        "Migration guide: https://docs.langchain.com/oss/python/migrate/event-streaming"
+    )
+    assert [str(warning.message) for warning in record] == [expected]
+    assert record[0].filename == __file__
+    assert (await stream).text == "hello"
+
+
+def test_stream_events_v3_through_bind_warns_at_caller() -> None:
+    model = FakeListChatModel(responses=["hello"])
+    with pytest.warns(LangChainDeprecationWarning) as record:
+        stream = model.bind(stop=["x"]).stream_events("hi", version="v3")
+    assert [warning.filename for warning in record] == [__file__]
+    assert stream.output.text == "hello"
+
+
+async def test_astream_events_v3_through_bind_warns_at_caller() -> None:
+    model = FakeListChatModel(responses=["hello"])
+    with pytest.warns(LangChainDeprecationWarning) as record:
+        stream = await model.bind(stop=["x"]).astream_events("hi", version="v3")
+    assert [warning.filename for warning in record] == [__file__]
+    assert (await stream).text == "hello"
+
+
+def test_invoke_with_v3_handler_attached_warns_nothing() -> None:
+    model = FakeListChatModel(responses=["hello"])
+    handler = _V2RecordingHandler()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        message = model.invoke("hi", config={"callbacks": [handler]})
+    assert [str(warning.message) for warning in caught] == []
+    assert handler.events, "the v3 handler must receive protocol events"
+    assert message.text == "hello"
+
+
+async def test_ainvoke_with_v3_handler_attached_warns_nothing() -> None:
+    model = FakeListChatModel(responses=["hello"])
+    handler = _AsyncV2RecordingHandler()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        message = await model.ainvoke("hi", config={"callbacks": [handler]})
+    assert [str(warning.message) for warning in caught] == []
+    assert handler.events, "the v3 handler must receive protocol events"
+    assert message.text == "hello"

@@ -2,7 +2,6 @@
 
 import asyncio
 import inspect
-import sys
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterable, Iterator, Sequence
 from functools import partial
@@ -23,7 +22,12 @@ from langchain_core.callbacks.manager import (
 )
 from langchain_core.chat_history import BaseChatMessageHistory
 from langchain_core.documents import Document
-from langchain_core.language_models import FakeStreamingListLLM, GenericFakeChatModel
+from langchain_core.language_models import (
+    FakeListChatModel,
+    FakeStreamingListLLM,
+    GenericFakeChatModel,
+)
+from langchain_core.language_models.fake_chat_models import FakeListChatModelError
 from langchain_core.messages import (
     AIMessage,
     AIMessageChunk,
@@ -55,6 +59,14 @@ from tests.unit_tests.runnables.test_runnable_events_v1 import (
     _assert_events_equal_allow_superset_metadata,
 )
 from tests.unit_tests.stubs import _any_id_ai_message, _any_id_ai_message_chunk
+
+# The v2 event tests include a compatibility case for `RunnableWithMessageHistory`,
+# so constructing that deprecated wrapper is expected in this module.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:RunnableWithMessageHistory is deprecated. Use LangGraph's built-in "
+    "persistence instead.:"
+    "langchain_core._api.deprecation.LangChainDeprecationWarning"
+)
 
 
 def _with_nulled_run_id(events: Sequence[StreamEvent]) -> list[StreamEvent]:
@@ -93,7 +105,7 @@ async def _collect_events(
 async def test_event_stream_with_simple_function_tool() -> None:
     """Test the event stream with a function and tool."""
 
-    def foo(x: int) -> dict:
+    def foo(x: int) -> dict[str, int]:
         """Foo."""
         _ = x
         return {"x": 5}
@@ -621,8 +633,6 @@ async def test_astream_with_model_in_chain() -> None:
 
     @RunnableLambda
     def i_dont_stream(value: Any, config: RunnableConfig) -> Any:
-        if sys.version_info >= (3, 11):
-            return model.invoke(value)
         return model.invoke(value, config)
 
     events = await _collect_events(i_dont_stream.astream_events("hello", version="v2"))
@@ -737,8 +747,6 @@ async def test_astream_with_model_in_chain() -> None:
 
     @RunnableLambda
     async def ai_dont_stream(value: Any, config: RunnableConfig) -> Any:
-        if sys.version_info >= (3, 11):
-            return await model.ainvoke(value)
         return await model.ainvoke(value, config)
 
     events = await _collect_events(ai_dont_stream.astream_events("hello", version="v2"))
@@ -1097,12 +1105,14 @@ async def test_event_streaming_with_tools() -> None:
         return "world"
 
     @tool
-    def with_parameters(x: int, y: str) -> dict:
+    def with_parameters(x: int, y: str) -> dict[str, Any]:
         """A tool that does nothing."""
         return {"x": x, "y": y}
 
     @tool
-    def with_parameters_and_callbacks(x: int, y: str, callbacks: Callbacks) -> dict:
+    def with_parameters_and_callbacks(
+        x: int, y: str, callbacks: Callbacks
+    ) -> dict[str, Any]:
         """A tool that does nothing."""
         _ = callbacks
         return {"x": x, "y": y}
@@ -1603,10 +1613,11 @@ async def test_event_stream_with_retry() -> None:
     def success(_: str) -> str:
         return "success"
 
+    error = ValueError("fail")
+
     def fail(_: str) -> None:
         """Simple func."""
-        msg = "fail"
-        raise ValueError(msg)
+        raise error
 
     chain = RunnableLambda(success) | RunnableLambda(fail).with_retry(
         stop_after_attempt=1,
@@ -1673,6 +1684,24 @@ async def test_event_stream_with_retry() -> None:
                 "run_id": "",
                 "parent_ids": [],
                 "tags": ["seq:step:1"],
+            },
+            {
+                "data": {"error": error, "input": "success"},
+                "event": "on_chain_error",
+                "metadata": {},
+                "name": "fail",
+                "run_id": "",
+                "parent_ids": [],
+                "tags": ["seq:step:2"],
+            },
+            {
+                "data": {"error": error, "input": "q"},
+                "event": "on_chain_error",
+                "metadata": {},
+                "name": "RunnableSequence",
+                "run_id": "",
+                "parent_ids": [],
+                "tags": [],
             },
         ],
     )
@@ -2784,11 +2813,6 @@ async def test_custom_event_root_dispatch() -> None:
         await adispatch_custom_event("event1", {"x": 1})
 
 
-IS_GTE_3_11 = sys.version_info >= (3, 11)
-
-
-# Test relies on automatically picking up RunnableConfig from contextvars
-@pytest.mark.skipif(not IS_GTE_3_11, reason="Requires Python >=3.11")
 async def test_custom_event_root_dispatch_with_in_tool() -> None:
     """Test adhoc event in a nested chain."""
 
@@ -2843,7 +2867,7 @@ async def test_tool_error_event_includes_tool_call_id() -> None:
     """Test that on_tool_error event includes tool_call_id when provided."""
 
     @tool
-    def failing_tool(x: int) -> str:
+    def failing_tool(x: int) -> str:  # noqa: ARG001
         """A tool that always fails."""
         msg = "Tool execution failed"
         raise ValueError(msg)
@@ -2883,7 +2907,7 @@ async def test_tool_error_event_tool_call_id_is_none_when_not_provided() -> None
     """Test that on_tool_error event has tool_call_id=None when not provided."""
 
     @tool
-    def failing_tool_no_id(x: int) -> str:
+    def failing_tool_no_id(x: int) -> str:  # noqa: ARG001
         """A tool that always fails."""
         msg = "Tool execution failed"
         raise ValueError(msg)
@@ -2908,3 +2932,69 @@ async def test_tool_error_event_tool_call_id_is_none_when_not_provided() -> None
     assert error_event["name"] == "failing_tool_no_id"
     assert "tool_call_id" in error_event["data"]
     assert error_event["data"]["tool_call_id"] is None
+
+
+def _fail(_: str) -> str:
+    msg = "chain failed"
+    raise ValueError(msg)
+
+
+def _echo(value: str) -> str:
+    return value
+
+
+class _FailingRetriever(BaseRetriever):
+    @override
+    def _get_relevant_documents(
+        self, query: str, *, run_manager: CallbackManagerForRetrieverRun
+    ) -> list[Document]:
+        msg = "retriever failed"
+        raise ValueError(msg)
+
+
+@pytest.mark.parametrize(
+    ("runnable", "error_type", "run_type", "error_input"),
+    [
+        (RunnableLambda(_fail), ValueError, "chain", "hi"),
+        (
+            FakeListChatModel(responses=["hi"], error_on_chunk_number=1),
+            FakeListChatModelError,
+            "chat_model",
+            {"messages": [[HumanMessage(content="hi")]]},
+        ),
+        (_FailingRetriever(), ValueError, "retriever", {"query": "hi"}),
+    ],
+)
+async def test_run_that_raises_ends_with_error_event(
+    runnable: Runnable[str, Any],
+    error_type: type[Exception],
+    run_type: str,
+    error_input: Any,
+) -> None:
+    events: list[StreamEvent] = []
+
+    async def collect_events() -> None:
+        async for event in runnable.astream_events("hi", version="v2"):
+            events.append(event)  # noqa: PERF401
+
+    with pytest.raises(error_type):
+        await collect_events()
+
+    assert [e["event"] for e in events if not e["event"].endswith("_stream")] == [
+        f"on_{run_type}_start",
+        f"on_{run_type}_error",
+    ]
+    assert events[-1]["run_id"] == events[0]["run_id"]
+    assert isinstance(events[-1]["data"]["error"], error_type)
+    assert events[-1]["data"]["input"] == error_input
+
+
+async def test_failed_child_of_a_run_that_recovers_still_ends() -> None:
+    recovering = RunnableLambda(_fail).with_fallbacks([RunnableLambda(_echo)])
+
+    events = [event async for event in recovering.astream_events("hi", version="v2")]
+
+    starts = [e["run_id"] for e in events if e["event"].endswith("_start")]
+    ends = [e["run_id"] for e in events if e["event"].endswith(("_end", "_error"))]
+    assert sorted(ends) == sorted(starts)
+    assert [e["name"] for e in events if e["event"] == "on_chain_error"] == ["_fail"]

@@ -88,6 +88,7 @@ _K8S_SUFFIX = ".svc.cluster.local"
 
 _LOOPBACK_IPV4 = ipaddress.IPv4Network("127.0.0.0/8")
 _LOOPBACK_IPV6 = ipaddress.IPv6Address("::1")
+_IPV4_COMPATIBLE_PREFIX = ipaddress.IPv6Network("::/96")
 
 # NAT64 well-known prefixes
 _NAT64_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
@@ -114,6 +115,9 @@ class SSRFPolicy:
     ] = ()
 
 
+DEFAULT_SSRF_POLICY = SSRFPolicy()
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -122,7 +126,7 @@ class SSRFPolicy:
 def _extract_embedded_ipv4(
     addr: ipaddress.IPv6Address,
 ) -> ipaddress.IPv4Address | None:
-    """Extract an embedded IPv4 from IPv4-mapped or NAT64 IPv6 addresses."""
+    """Extract IPv4 from mapped, compatible, or NAT64 IPv6 addresses."""
     # Check ipv4_mapped first (covers ::ffff:x.x.x.x)
     if addr.ipv4_mapped is not None:
         return addr.ipv4_mapped
@@ -131,6 +135,9 @@ def _extract_embedded_ipv4(
     if addr in _NAT64_PREFIX or addr in _NAT64_DISCOVERY_PREFIX:
         raw = addr.packed
         return ipaddress.IPv4Address(raw[-4:])
+
+    if addr in _IPV4_COMPATIBLE_PREFIX and int(addr) > 1:
+        return ipaddress.IPv4Address(int(addr))
 
     return None
 
@@ -144,19 +151,19 @@ def _ip_in_blocked_networks(
     # @functools.lru_cache (key on (addr, id(policy))).
     if isinstance(addr, ipaddress.IPv4Address):
         if policy.block_private_ips:
-            for net in _BLOCKED_IPV4_NETWORKS:
-                if addr in net:
+            for blocked_ipv4_net in _BLOCKED_IPV4_NETWORKS:
+                if addr in blocked_ipv4_net:
                     return "private IP range"
-        for net in policy.additional_blocked_cidrs:  # type: ignore[assignment]
-            if isinstance(net, ipaddress.IPv4Network) and addr in net:
+        for blocked_cidr in policy.additional_blocked_cidrs:
+            if isinstance(blocked_cidr, ipaddress.IPv4Network) and addr in blocked_cidr:
                 return "blocked CIDR"
     else:
         if policy.block_private_ips:
-            for net in _BLOCKED_IPV6_NETWORKS:  # type: ignore[assignment]
-                if addr in net:
+            for blocked_ipv6_net in _BLOCKED_IPV6_NETWORKS:
+                if addr in blocked_ipv6_net:
                     return "private IP range"
-        for net in policy.additional_blocked_cidrs:  # type: ignore[assignment]
-            if isinstance(net, ipaddress.IPv6Network) and addr in net:
+        for blocked_cidr in policy.additional_blocked_cidrs:
+            if isinstance(blocked_cidr, ipaddress.IPv6Network) and addr in blocked_cidr:
                 return "blocked CIDR"
 
     # Loopback check — independent of block_private_ips so that
@@ -176,7 +183,7 @@ def _ip_in_blocked_networks(
     if policy.block_cloud_metadata:
         if str(addr) in _CLOUD_METADATA_IPS:
             return "cloud metadata endpoint"
-        for net in _CLOUD_METADATA_NETWORKS:  # type: ignore[assignment]
+        for net in _CLOUD_METADATA_NETWORKS:
             if addr in net:
                 return "cloud metadata endpoint"
 
@@ -196,9 +203,11 @@ def validate_resolved_ip(ip_str: str, policy: SSRFPolicy) -> None:
     try:
         addr = ipaddress.ip_address(ip_str)
     except ValueError as exc:
-        raise SSRFBlockedError("invalid IP address") from exc
+        msg = "invalid IP address"
+        raise SSRFBlockedError(msg) from exc
 
     if isinstance(addr, ipaddress.IPv6Address):
+        addr = ipaddress.IPv6Address(int(addr))
         inner = _extract_embedded_ipv4(addr)
         if inner is not None:
             addr = inner
@@ -216,13 +225,16 @@ def validate_hostname(hostname: str, policy: SSRFPolicy) -> None:
     lower = hostname.lower()
 
     if policy.block_localhost and lower in _LOCALHOST_NAMES:
-        raise SSRFBlockedError("localhost address")
+        msg = "localhost address"
+        raise SSRFBlockedError(msg)
 
     if policy.block_cloud_metadata and lower in _CLOUD_METADATA_HOSTNAMES:
-        raise SSRFBlockedError("cloud metadata endpoint")
+        msg = "cloud metadata endpoint"
+        raise SSRFBlockedError(msg)
 
     if policy.block_k8s_internal and lower.endswith(_K8S_SUFFIX):
-        raise SSRFBlockedError("Kubernetes internal DNS")
+        msg = "Kubernetes internal DNS"
+        raise SSRFBlockedError(msg)
 
 
 def _effective_allowed_hosts(policy: SSRFPolicy) -> frozenset[str]:
@@ -235,7 +247,7 @@ def _effective_allowed_hosts(policy: SSRFPolicy) -> frozenset[str]:
     return policy.allowed_hosts
 
 
-async def validate_url(url: str, policy: SSRFPolicy = SSRFPolicy()) -> None:
+async def validate_url(url: str, policy: SSRFPolicy = DEFAULT_SSRF_POLICY) -> None:
     """Validate a URL against the SSRF policy, including DNS resolution.
 
     This is the primary entry-point for async code paths. It delegates
@@ -268,7 +280,7 @@ async def validate_url(url: str, policy: SSRFPolicy = SSRFPolicy()) -> None:
         validate_resolved_ip(str(sockaddr[0]), policy)
 
 
-def validate_url_sync(url: str, policy: SSRFPolicy = SSRFPolicy()) -> None:
+def validate_url_sync(url: str, policy: SSRFPolicy = DEFAULT_SSRF_POLICY) -> None:
     """Synchronous URL validation (no DNS resolution).
 
     Suitable for Pydantic validators and other sync contexts. Checks scheme

@@ -17,7 +17,7 @@ from langchain_model_profiles.cli import (
 
 
 @pytest.fixture
-def mock_models_dev_response() -> dict:
+def mock_models_dev_response() -> dict[str, Any]:
     """Create a mock response from models.dev API."""
     return {
         "anthropic": {
@@ -57,7 +57,7 @@ def mock_models_dev_response() -> dict:
 
 
 def test_refresh_generates_profiles_file(
-    tmp_path: Path, mock_models_dev_response: dict
+    tmp_path: Path, mock_models_dev_response: dict[str, Any]
 ) -> None:
     """Test that refresh command generates _profiles.py with merged data."""
     data_dir = tmp_path / "data"
@@ -101,7 +101,7 @@ pdf_inputs = true
 
 
 def test_refresh_raises_error_for_missing_provider(
-    tmp_path: Path, mock_models_dev_response: dict
+    tmp_path: Path, mock_models_dev_response: dict[str, Any]
 ) -> None:
     """Test that refresh exits with error for non-existent provider."""
     data_dir = tmp_path / "data"
@@ -127,7 +127,7 @@ def test_refresh_raises_error_for_missing_provider(
 
 
 def test_refresh_works_without_augmentations(
-    tmp_path: Path, mock_models_dev_response: dict
+    tmp_path: Path, mock_models_dev_response: dict[str, Any]
 ) -> None:
     """Test that refresh works even without augmentations file."""
     data_dir = tmp_path / "data"
@@ -151,7 +151,7 @@ def test_refresh_works_without_augmentations(
 
 
 def test_refresh_aborts_when_user_declines_external_directory(
-    tmp_path: Path, mock_models_dev_response: dict
+    tmp_path: Path, mock_models_dev_response: dict[str, Any]
 ) -> None:
     """Test that refresh aborts when user declines writing to external directory."""
     data_dir = tmp_path / "data"
@@ -177,7 +177,7 @@ def test_refresh_aborts_when_user_declines_external_directory(
 
 
 def test_refresh_includes_models_defined_only_in_augmentations(
-    tmp_path: Path, mock_models_dev_response: dict
+    tmp_path: Path, mock_models_dev_response: dict[str, Any]
 ) -> None:
     """Ensure models that only exist in augmentations are emitted."""
     data_dir = tmp_path / "data"
@@ -212,19 +212,15 @@ max_input_tokens = 123
     assert spec
     assert spec.loader
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    spec.loader.exec_module(module)
 
-    assert "custom-offline-model" in module._PROFILES  # type: ignore[attr-defined]
-    assert (
-        module._PROFILES["custom-offline-model"]["structured_output"] is True  # type: ignore[index]
-    )
-    assert (
-        module._PROFILES["custom-offline-model"]["max_input_tokens"] == 123  # type: ignore[index]
-    )
+    assert "custom-offline-model" in module._PROFILES
+    assert module._PROFILES["custom-offline-model"]["structured_output"] is True
+    assert module._PROFILES["custom-offline-model"]["max_input_tokens"] == 123
 
 
 def test_refresh_generates_sorted_profiles(
-    tmp_path: Path, mock_models_dev_response: dict
+    tmp_path: Path, mock_models_dev_response: dict[str, Any]
 ) -> None:
     """Test that profiles are sorted alphabetically by model ID."""
     data_dir = tmp_path / "data"
@@ -273,9 +269,9 @@ def test_refresh_generates_sorted_profiles(
     assert spec
     assert spec.loader
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    spec.loader.exec_module(module)
 
-    model_ids = list(module._PROFILES.keys())  # type: ignore[attr-defined]
+    model_ids = list(module._PROFILES.keys())
     assert model_ids == sorted(model_ids), f"Profile keys are not sorted: {model_ids}"
 
 
@@ -472,3 +468,157 @@ class TestWarnUndeclaredProfileKeys:
             side_effect=TypeError("broken"),
         ):
             _warn_undeclared_profile_keys(profiles)
+
+
+@pytest.mark.parametrize(
+    "cache",
+    [
+        None,
+        False,
+        {"implicit": True},
+        {
+            "explicit": {
+                "ttl": ["5m", "1h"],
+                "min_tokens": 4096,
+                "max_breakpoints": 4,
+                "targets": ["messages"],
+            }
+        },
+    ],
+)
+def test_refresh_supplements_v1_with_v2_cache(
+    tmp_path: Path, mock_models_dev_response: dict[str, Any], cache: object
+) -> None:
+    """Only cache metadata is taken from v2, preserving false and unknown."""
+    v1 = Mock()
+    v1.json.return_value = mock_models_dev_response
+    v2 = Mock()
+    v2.json.return_value = {
+        "anthropic": {
+            "models": {
+                "claude-3-opus": {
+                    "name": "Not the v1 name",
+                    "capabilities": {"cache": cache},
+                },
+                "v2-only": {"capabilities": {"cache": {"implicit": True}}},
+            }
+        }
+    }
+    with (
+        patch("langchain_model_profiles.cli.httpx.get", side_effect=[v1, v2]),
+        patch("builtins.input", return_value="y"),
+    ):
+        refresh("anthropic", tmp_path)
+    spec = importlib.util.spec_from_file_location(
+        "cache_profiles", tmp_path / "_profiles.py"
+    )
+    assert spec
+    assert spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    profile = module._PROFILES["claude-3-opus"]
+    assert profile["name"] == "Claude 3 Opus"
+    if cache is None:
+        assert "cache" not in profile
+    else:
+        assert profile["cache"] == cache
+    assert "cache" not in module._PROFILES["claude-3-sonnet"]
+    assert "v2-only" not in module._PROFILES
+
+
+def test_refresh_cache_override_precedence(
+    tmp_path: Path, mock_models_dev_response: dict[str, Any]
+) -> None:
+    """Provider/model overrides win, including models absent from v1."""
+    (tmp_path / "profile_augmentations.toml").write_text("""
+[overrides.cache.explicit]
+ttl = ["1h"]
+[overrides."claude-3-opus"]
+cache = false
+[overrides."v2-only"]
+name = "Local model"
+""")
+    v1 = Mock()
+    v1.json.return_value = mock_models_dev_response
+    v2 = Mock()
+    v2.json.return_value = {
+        "anthropic": {
+            "models": {
+                model: {"capabilities": {"cache": {"implicit": True}}}
+                for model in ("claude-3-opus", "v2-only")
+            }
+        }
+    }
+    with (
+        patch("langchain_model_profiles.cli.httpx.get", side_effect=[v1, v2]),
+        patch("builtins.input", return_value="y"),
+    ):
+        refresh("anthropic", tmp_path)
+    spec = importlib.util.spec_from_file_location(
+        "cache_overrides", tmp_path / "_profiles.py"
+    )
+    assert spec
+    assert spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._PROFILES["claude-3-opus"]["cache"] is False
+    assert module._PROFILES["claude-3-sonnet"]["cache"] == {"explicit": {"ttl": ["1h"]}}
+    assert module._PROFILES["v2-only"] == {
+        "cache": {"explicit": {"ttl": ["1h"]}},
+        "name": "Local model",
+    }
+
+
+def test_refresh_preserves_output_on_v2_failure(
+    tmp_path: Path, mock_models_dev_response: dict[str, Any]
+) -> None:
+    """A failed supplemental download must not erase existing cache metadata."""
+    import httpx
+
+    output = tmp_path / "_profiles.py"
+    output.write_text("original")
+    v1 = Mock()
+    v1.json.return_value = mock_models_dev_response
+    with (
+        patch(
+            "langchain_model_profiles.cli.httpx.get",
+            side_effect=[v1, httpx.TimeoutException("timeout")],
+        ),
+        patch("builtins.input", return_value="y"),
+        pytest.raises(SystemExit),
+    ):
+        refresh("anthropic", tmp_path)
+    assert output.read_text() == "original"
+
+
+def test_refresh_normalizes_cache_after_overrides(
+    tmp_path: Path, mock_models_dev_response: dict[str, Any]
+) -> None:
+    """Malformed local overrides are sanitized before the module is written."""
+    (tmp_path / "profile_augmentations.toml").write_text("""
+[overrides."claude-3-opus".cache.explicit]
+ttl = ["forever"]
+min_tokens = true
+targets = ["tool_results"]
+""")
+    response = Mock()
+    response.json.return_value = mock_models_dev_response
+    with (
+        patch("langchain_model_profiles.cli.httpx.get", return_value=response),
+        patch("builtins.input", return_value="y"),
+        pytest.warns(
+            UserWarning,
+            match=r"claude-3-opus: cache.explicit.ttl, cache.explicit.min_tokens",
+        ),
+    ):
+        refresh("anthropic", tmp_path)
+    spec = importlib.util.spec_from_file_location(
+        "normalized_cache", tmp_path / "_profiles.py"
+    )
+    assert spec
+    assert spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module._PROFILES["claude-3-opus"]["cache"] == {
+        "explicit": {"targets": ["tool_results"]}
+    }

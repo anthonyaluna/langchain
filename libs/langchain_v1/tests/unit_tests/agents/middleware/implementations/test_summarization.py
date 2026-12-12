@@ -1,15 +1,18 @@
 from collections.abc import Iterable
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 from langchain_core.callbacks import AsyncCallbackManagerForLLMRun, CallbackManagerForLLMRun
+from langchain_core.exceptions import ContextOverflowError, ModelAuthenticationError
 from langchain_core.language_models import ModelProfile
 from langchain_core.language_models.base import (
     LangSmithParams,
     LanguageModelInput,
 )
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import (
     AIMessage,
     AnyMessage,
@@ -21,19 +24,43 @@ from langchain_core.messages import (
 )
 from langchain_core.messages.utils import count_tokens_approximately, get_buffer_string
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.runnables import RunnableConfig
+from langchain_core.runnables import RunnableConfig, RunnableLambda
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.constants import TAG_NOSTREAM
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.runtime import Runtime
 from pydantic import Field
 from typing_extensions import override
 
-from langchain.agents import AgentState
+from langchain.agents import AgentState, create_agent
+from langchain.agents.middleware.internal_call_transformer import (
+    INTERNAL_CALL_METADATA_KEY,
+    _internal_call_metadata,
+)
 from langchain.agents.middleware.summarization import (
+    ContextSize,
     SummarizationMiddleware,
+    TriggerClause,
     _provider_matches,
 )
 from langchain.chat_models import init_chat_model
 from tests.unit_tests.agents.model import FakeToolCallingModel
+
+OPENAI_TEST_MODEL = "gpt-5.5"
+
+
+def _langchain_pyproject_major_version() -> int:
+    """Read the `langchain` package major version from `pyproject.toml`."""
+    pyproject = next(
+        parent / "pyproject.toml"
+        for parent in Path(__file__).parents
+        if (parent / "pyproject.toml").exists()
+    )
+    for line in pyproject.read_text().splitlines():
+        if line.startswith("version = "):
+            return int(line.split('"')[1].split(".")[0])
+    msg = "Could not find project version in pyproject.toml"
+    raise AssertionError(msg)
 
 
 class MockChatModel(BaseChatModel):
@@ -83,6 +110,14 @@ class ProfileChatModel(BaseChatModel):
     @property
     def _llm_type(self) -> str:
         return "mock"
+
+
+class ProfileProviderChatModel(ProfileChatModel):
+    """Mock chat model with profile and provider metadata."""
+
+    @override
+    def _get_ls_params(self, stop: list[str] | None = None, **kwargs: Any) -> LangSmithParams:
+        return LangSmithParams(ls_provider="mock", ls_model_type="chat")
 
 
 def test_summarization_middleware_initialization() -> None:
@@ -214,14 +249,328 @@ def test_summarization_middleware_summary_creation() -> None:
             return "mock"
 
     middleware_error = SummarizationMiddleware(model=ErrorModel(), trigger=("tokens", 1000))
-    summary = middleware_error._create_summary(messages)
-    assert "Error generating summary: Model error" in summary
+    # Bypass the retry wrapper so this test isn't slowed by real backoff delay; retry
+    # behavior itself is covered by test_summarization_middleware_retries_transient_failure_in_call.
+    middleware_error._summary_model = middleware_error.model
+    with pytest.raises(ValueError, match="Model error"):
+        middleware_error._create_summary(messages)
 
     # Test we raise warning if max_tokens_before_summary or messages_to_keep is specified
     with pytest.warns(DeprecationWarning, match="max_tokens_before_summary is deprecated"):
         SummarizationMiddleware(model=MockChatModel(), max_tokens_before_summary=500)
     with pytest.warns(DeprecationWarning, match="messages_to_keep is deprecated"):
         SummarizationMiddleware(model=MockChatModel(), messages_to_keep=5)
+
+
+def test_summarization_middleware_retries_transient_failure_in_call() -> None:
+    """A transient failure must be retried in-process via `Runnable.with_retry`.
+
+    A single `_create_summary` call must succeed if the underlying model recovers
+    within 3 attempts, without the caller ever observing a failure.
+    """
+
+    class FlakyModel(BaseChatModel):
+        """Model that fails a fixed number of times, then succeeds."""
+
+        fail_count: int = Field(default=0)
+        attempts: int = Field(default=0)
+
+        @override
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.attempts += 1
+            if self.attempts <= self.fail_count:
+                msg = "429 Too Many Requests (simulated transient failure)"
+                raise RuntimeError(msg)
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Summary."))])
+
+        @property
+        def _llm_type(self) -> str:
+            return "mock"
+
+    model = FlakyModel(fail_count=2)
+    middleware = SummarizationMiddleware(model=model, trigger=("messages", 2))
+    # No delay between attempts so the test runs fast and deterministically; the
+    # retry count itself (3, `Runnable.with_retry`'s own default) is untouched.
+    middleware._summary_model.wait_exponential_jitter = False  # type: ignore[attr-defined]
+
+    summary = middleware._create_summary([HumanMessage(content="hi")])
+
+    assert summary == "Summary."
+    assert model.attempts == 3
+
+
+class _AlwaysFailingModel(BaseChatModel):
+    """Chat model whose sync and async summary calls always raise."""
+
+    @override
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        msg = "429 Too Many Requests"
+        raise RuntimeError(msg)
+
+    @override
+    async def _agenerate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: AsyncCallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        msg = "429 Too Many Requests"
+        raise RuntimeError(msg)
+
+    @property
+    def _llm_type(self) -> str:
+        return "mock"
+
+
+def _skip_retry(middleware: SummarizationMiddleware) -> None:
+    """Bypass the retry wrapper so failure-path tests aren't slowed by real backoff.
+
+    Retry behavior itself is covered by
+    `test_summarization_middleware_retries_transient_failure_in_call`.
+    """
+    middleware._summary_model = middleware.model
+
+
+def test_create_summary_raises_on_failure() -> None:
+    """`_create_summary` must raise, never fabricate a fake summary string."""
+    middleware = SummarizationMiddleware(model=_AlwaysFailingModel())
+    _skip_retry(middleware)
+
+    with pytest.raises(RuntimeError, match="429 Too Many Requests"):
+        middleware._create_summary([HumanMessage(content="hi")])
+
+
+async def test_acreate_summary_raises_on_failure() -> None:
+    """Async: `_acreate_summary` must raise on failure."""
+    middleware = SummarizationMiddleware(model=_AlwaysFailingModel())
+    _skip_retry(middleware)
+
+    with pytest.raises(RuntimeError, match="429 Too Many Requests"):
+        await middleware._acreate_summary([HumanMessage(content="hi")])
+
+
+class _OverflowingModel(BaseChatModel):
+    """Raises `ContextOverflowError` for prompts longer than `max_chars`."""
+
+    max_chars: int
+    prompts: list[str] = Field(default_factory=list)
+
+    @override
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        prompt = messages[-1].text
+        self.prompts.append(prompt)
+        if len(prompt) > self.max_chars:
+            msg = "prompt is too long"
+            raise ContextOverflowError(msg)
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Summary."))])
+
+    @property
+    def _llm_type(self) -> str:
+        return "mock"
+
+
+def _long_history() -> list[AnyMessage]:
+    return [HumanMessage(content=f"turn-{i} " * 500) for i in range(10)]
+
+
+def test_create_summary_does_not_retry_non_retryable_errors() -> None:
+    class AuthFailingModel(BaseChatModel):
+        attempts: int = 0
+
+        @override
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.attempts += 1
+            msg = "invalid api key"
+            raise ModelAuthenticationError(msg)
+
+        @property
+        def _llm_type(self) -> str:
+            return "mock"
+
+    model = AuthFailingModel()
+    middleware = SummarizationMiddleware(model=model)
+    middleware._summary_model.wait_exponential_jitter = False  # type: ignore[attr-defined]
+
+    with pytest.raises(ModelAuthenticationError):
+        middleware._create_summary([HumanMessage(content="hi")])
+    assert model.attempts == 1
+
+
+def test_create_summary_recovers_from_context_overflow() -> None:
+    model = _OverflowingModel(max_chars=25_000)
+    middleware = SummarizationMiddleware(model=model, trim_tokens_to_summarize=None)
+
+    assert middleware._create_summary(_long_history()) == "Summary."
+    assert len(model.prompts) == 2
+    retry_prompt = model.prompts[1]
+    assert "turn-0" in retry_prompt
+    assert "turn-5" not in retry_prompt
+    assert "turn-9" in retry_prompt
+
+
+async def test_acreate_summary_recovers_from_context_overflow() -> None:
+    model = _OverflowingModel(max_chars=25_000)
+    middleware = SummarizationMiddleware(model=model, trim_tokens_to_summarize=None)
+
+    assert await middleware._acreate_summary(_long_history()) == "Summary."
+    assert len(model.prompts) == 2
+    assert "turn-0" in model.prompts[1]
+    assert "turn-5" not in model.prompts[1]
+    assert "turn-9" in model.prompts[1]
+
+
+def test_create_summary_raises_on_persistent_context_overflow() -> None:
+    model = _OverflowingModel(max_chars=10)
+    middleware = SummarizationMiddleware(model=model, trim_tokens_to_summarize=None)
+
+    with pytest.raises(ContextOverflowError):
+        middleware._create_summary(_long_history())
+    assert len(model.prompts) == 2
+
+
+def test_summarization_middleware_before_model_raises_on_summary_failure() -> None:
+    """A failed summary generation must raise, never fabricate a summary or delete history."""
+    middleware = SummarizationMiddleware(
+        model=_AlwaysFailingModel(), trigger=("messages", 2), keep=("messages", 1)
+    )
+    _skip_retry(middleware)
+    messages: list[AnyMessage] = [
+        HumanMessage(content="hi", id="h0"),
+        AIMessage(content="hello", id="a0"),
+        HumanMessage(content="how are you", id="h1"),
+    ]
+    state = AgentState[Any](messages=messages)
+
+    with pytest.raises(RuntimeError, match="429 Too Many Requests"):
+        middleware.before_model(state, Runtime())
+
+    # The original message list is untouched - no fabricated summary, no deletion.
+    assert state["messages"] == messages
+
+
+async def test_summarization_middleware_abefore_model_raises_on_summary_failure() -> None:
+    """Async: same raise-on-failure behavior as `before_model`."""
+    middleware = SummarizationMiddleware(
+        model=_AlwaysFailingModel(), trigger=("messages", 2), keep=("messages", 1)
+    )
+    _skip_retry(middleware)
+    messages: list[AnyMessage] = [
+        HumanMessage(content="hi", id="h0"),
+        AIMessage(content="hello", id="a0"),
+        HumanMessage(content="how are you", id="h1"),
+    ]
+    state = AgentState[Any](messages=messages)
+
+    with pytest.raises(RuntimeError, match="429 Too Many Requests"):
+        await middleware.abefore_model(state, Runtime())
+
+    assert state["messages"] == messages
+
+
+def test_summarization_middleware_e2e_failure_raises_without_corrupting_history() -> None:
+    """End-to-end regression test.
+
+    Verifies that exhausted summary retries raise an error without corrupting
+    checkpointed history, and that summarization succeeds on a later invocation
+    once the model recovers.
+    """
+
+    class TemporarilyFailingSummaryModel(BaseChatModel):
+        """Summary-only model that fails until `working` is set to `True`."""
+
+        working: bool = Field(default=False)
+
+        @override
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            if not self.working:
+                msg = "429 Too Many Requests (simulated persistent failure)"
+                raise RuntimeError(msg)
+            summary = AIMessage(content="Summary of the conversation so far.")
+            return ChatResult(generations=[ChatGeneration(message=summary)])
+
+        @property
+        def _llm_type(self) -> str:
+            return "mock"
+
+    main_model = FakeToolCallingModel()
+    summary_model = TemporarilyFailingSummaryModel()
+    middleware = SummarizationMiddleware(
+        model=summary_model, trigger=("messages", 6), keep=("messages", 2)
+    )
+    _skip_retry(middleware)
+
+    agent = create_agent(
+        model=main_model,
+        tools=[],
+        middleware=[middleware],
+        checkpointer=InMemorySaver(),
+    )
+    config: RunnableConfig = {"configurable": {"thread_id": "e2e-summary-failure"}}
+
+    # Build up history below the ("messages", 6) trigger threshold.
+    for i in range(3):
+        agent.invoke({"messages": [HumanMessage(f"turn {i}")]}, config)
+
+    messages_below_threshold = agent.get_state(config).values["messages"]
+    assert len(messages_below_threshold) == 6
+
+    # This turn triggers summarization, which fails and raises. The new human
+    # message is checkpointed, but no AI response, summary, or message removal occurs.
+    with pytest.raises(RuntimeError, match="429 Too Many Requests"):
+        agent.invoke({"messages": [HumanMessage("turn 3")]}, config)
+
+    messages_after_failed_summary = agent.get_state(config).values["messages"]
+    assert messages_after_failed_summary[:-1] == messages_below_threshold
+    assert messages_after_failed_summary[-1].content == "turn 3"
+    assert not any(
+        "Error generating summary" in (m.content or "") for m in messages_after_failed_summary
+    )
+
+    # Once the summarizer is fixed, retrying the same turn must succeed and
+    # actually summarize, proving the earlier failure didn't corrupt anything.
+    summary_model.working = True
+    agent.invoke({"messages": [HumanMessage("turn 3")]}, config)
+
+    messages_after_recovered_summary = agent.get_state(config).values["messages"]
+    assert len(messages_after_recovered_summary) < len(messages_after_failed_summary)
+    assert any(
+        "summary of the conversation" in (m.content or "").lower()
+        for m in messages_after_recovered_summary
+    )
+    assert not any(m.content == "turn 0" for m in messages_after_recovered_summary), (
+        "history should actually be trimmed once summarization succeeds"
+    )
 
 
 def test_summarization_middleware_trim_limit_none_keeps_all_messages() -> None:
@@ -909,9 +1258,10 @@ async def test_summarization_middleware_async_error_handling() -> None:
             return "mock"
 
     middleware = SummarizationMiddleware(model=ErrorAsyncModel(), trigger=("messages", 5))
+    _skip_retry(middleware)
     messages: list[AnyMessage] = [HumanMessage(content="test")]
-    summary = await middleware._acreate_summary(messages)
-    assert "Error generating summary: Async model error" in summary
+    with pytest.raises(ValueError, match="Async model error"):
+        await middleware._acreate_summary(messages)
 
 
 def test_summarization_middleware_cutoff_at_boundary() -> None:
@@ -928,6 +1278,40 @@ def test_summarization_middleware_cutoff_at_boundary() -> None:
     # When we want to keep more messages than we have
     cutoff = middleware._find_safe_cutoff(messages, 10)
     assert cutoff == 0
+
+
+def test_summarization_middleware_skips_when_no_safe_cutoff() -> None:
+    """Do not summarize when message retention leaves no older history to drop."""
+
+    def token_counter(_: Iterable[MessageLikeRepresentation]) -> int:
+        return 1500
+
+    middleware = SummarizationMiddleware(
+        model=MockChatModel(),
+        trigger=("tokens", 1000),
+        keep=("messages", 1),
+        token_counter=token_counter,
+    )
+    state = AgentState[Any](messages=[HumanMessage(content="Current request")])
+
+    assert middleware.before_model(state, Runtime()) is None
+
+
+async def test_summarization_middleware_skips_when_no_safe_cutoff_async() -> None:
+    """Do not summarize when async message retention has no older history to drop."""
+
+    def token_counter(_: Iterable[MessageLikeRepresentation]) -> int:
+        return 1500
+
+    middleware = SummarizationMiddleware(
+        model=MockChatModel(),
+        trigger=("tokens", 1000),
+        keep=("messages", 1),
+        token_counter=token_counter,
+    )
+    state = AgentState[Any](messages=[HumanMessage(content="Current request")])
+
+    assert await middleware.abefore_model(state, Runtime()) is None
 
 
 def test_summarization_middleware_deprecated_parameters_with_defaults() -> None:
@@ -1091,6 +1475,564 @@ def test_summarization_middleware_cutoff_at_start_of_tool_sequence() -> None:
     assert cutoff == 2
 
 
+def test_trigger_copies_mutable_inputs() -> None:
+    """Test caller mutations do not change stored trigger configuration."""
+    model = FakeToolCallingModel()
+    clause: TriggerClause = {"tokens": 1000}
+    trigger: list[ContextSize | TriggerClause] = [clause]
+
+    middleware = SummarizationMiddleware(
+        model=model,
+        trigger=trigger,
+        keep=("messages", 2),
+    )
+
+    clause["messages"] = 1
+    trigger.append(("messages", 1))
+
+    assert middleware.trigger == [{"tokens": 1000}]
+
+    def token_counter_low(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 500
+
+    middleware.token_counter = token_counter_low
+    state = AgentState(messages=[HumanMessage(content="1"), HumanMessage(content="2")])
+    result = middleware.before_model(state, Runtime())
+    assert result is None
+
+
+def test_trigger_clauses_are_canonical_representation() -> None:
+    """Test `_trigger_clauses` is the canonical AND/OR trigger representation."""
+    middleware = SummarizationMiddleware(
+        model=FakeToolCallingModel(),
+        trigger=[("messages", 5), {"tokens": 1000}, {"tokens": 2000, "messages": 10}],
+    )
+
+    assert middleware._trigger_clauses == [
+        {"messages": 5},
+        {"tokens": 1000},
+        {"tokens": 2000, "messages": 10},
+    ]
+
+
+def test_trigger_conditions_legacy_tuple_view_remove_in_2_0() -> None:
+    """Test `_trigger_conditions` remains a temporary tuple-shaped compatibility view."""
+    assert _langchain_pyproject_major_version() < 2, (
+        "Remove `_trigger_conditions` and this compatibility test in LangChain 2.0."
+    )
+    middleware = SummarizationMiddleware(
+        model=FakeToolCallingModel(),
+        trigger=[("messages", 5), {"tokens": 1000}, {"tokens": 2000, "messages": 10}],
+    )
+
+    assert middleware._trigger_conditions == [("messages", 5), ("tokens", 1000)]
+
+
+def test_compound_trigger_has_no_legacy_tuple_projection() -> None:
+    """Test compound AND clauses are not misrepresented as legacy OR tuples."""
+    middleware = SummarizationMiddleware(
+        model=FakeToolCallingModel(),
+        trigger={"tokens": 1000, "messages": 5},
+    )
+
+    assert middleware._trigger_clauses == [{"tokens": 1000, "messages": 5}]
+    assert middleware._trigger_conditions == []
+
+
+def test_and_trigger_conditions() -> None:
+    """Test AND-capable trigger conditions (all conditions in dict must be met)."""
+    model = FakeToolCallingModel()
+
+    # Create middleware with AND condition: tokens >= 1000 AND messages >= 5
+    middleware = SummarizationMiddleware(
+        model=model,
+        trigger={"tokens": 1000, "messages": 5},
+        keep=("messages", 2),  # Explicitly set a smaller keep value
+    )
+
+    # Test case 1: Only tokens threshold met (messages = 3 < 5)
+    # Should NOT trigger summarization
+    def token_counter_high(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 1500  # Above token threshold
+
+    middleware.token_counter = token_counter_high
+    state = AgentState(
+        messages=[
+            HumanMessage(content="1"),
+            AIMessage(content="2"),
+            HumanMessage(content="3"),
+        ]
+    )
+    result = middleware.before_model(state, Runtime())
+    assert result is None, "Should not summarize when only tokens condition is met"
+
+    # Test case 2: Only messages threshold met (tokens = 500 < 1000)
+    # Should NOT trigger summarization
+    def token_counter_low(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 500  # Below token threshold
+
+    middleware.token_counter = token_counter_low
+    state = AgentState(
+        messages=[
+            HumanMessage(content="1"),
+            AIMessage(content="2"),
+            HumanMessage(content="3"),
+            AIMessage(content="4"),
+            HumanMessage(content="5"),
+            AIMessage(content="6"),
+        ]
+    )
+    result = middleware.before_model(state, Runtime())
+    assert result is None, "Should not summarize when only messages condition is met"
+
+    # Test case 3: Both conditions met (tokens >= 1000 AND messages >= 5)
+    # Should trigger summarization
+    middleware.token_counter = token_counter_high
+    result = middleware.before_model(state, Runtime())
+    assert result is not None, "Should summarize when both conditions are met"
+    assert isinstance(result["messages"][0], RemoveMessage)
+
+
+def test_or_trigger_conditions_with_and_clauses() -> None:
+    """Test OR across multiple AND clauses."""
+    model = FakeToolCallingModel()
+
+    # Create middleware with OR of AND conditions:
+    # (tokens >= 5000 AND messages >= 3) OR (tokens >= 3000 AND messages >= 6)
+    middleware = SummarizationMiddleware(
+        model=model,
+        trigger=[
+            {"tokens": 5000, "messages": 3},
+            {"tokens": 3000, "messages": 6},
+        ],
+        keep=("messages", 2),
+    )
+
+    # Test case 1: First clause met (tokens = 5500, messages = 4)
+    # Should trigger summarization
+    def token_counter_5500(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 5500
+
+    middleware.token_counter = token_counter_5500
+    state = AgentState(
+        messages=[
+            HumanMessage(content="1"),
+            AIMessage(content="2"),
+            HumanMessage(content="3"),
+            AIMessage(content="4"),
+        ]
+    )
+    result = middleware.before_model(state, Runtime())
+    assert result is not None, "Should summarize when first OR clause is met"
+
+    # Test case 2: Second clause met (tokens = 3500, messages = 7)
+    # Should trigger summarization
+    def token_counter_3500(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 3500
+
+    middleware.token_counter = token_counter_3500
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(7)])
+    result = middleware.before_model(state, Runtime())
+    assert result is not None, "Should summarize when second OR clause is met"
+
+    # Test case 3: Neither clause fully met
+    # (tokens = 4500 meets second token threshold but not message count)
+    # (messages = 4 meets first message threshold but not token count)
+    # Should NOT trigger summarization
+    def token_counter_4500(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 4500
+
+    middleware.token_counter = token_counter_4500
+    state = AgentState(
+        messages=[
+            HumanMessage(content="1"),
+            AIMessage(content="2"),
+            HumanMessage(content="3"),
+            AIMessage(content="4"),
+        ]
+    )
+    result = middleware.before_model(state, Runtime())
+    assert result is None, "Should not summarize when no complete clause is met"
+
+
+async def test_and_trigger_conditions_async() -> None:
+    """AND-capable trigger conditions via the async `abefore_model` path."""
+    middleware = SummarizationMiddleware(
+        model=FakeToolCallingModel(),
+        trigger={"tokens": 1000, "messages": 5},
+        keep=("messages", 2),
+    )
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(6)])
+
+    # Only the messages threshold met (tokens below) -> should not summarize.
+    def token_counter_low(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 500
+
+    middleware.token_counter = token_counter_low
+    result = await middleware.abefore_model(state, Runtime())
+    assert result is None, "Should not summarize when only messages condition is met"
+
+    # Both conditions met -> should summarize.
+    def token_counter_high(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 1500
+
+    middleware.token_counter = token_counter_high
+    result = await middleware.abefore_model(state, Runtime())
+    assert result is not None, "Should summarize when both conditions are met"
+    assert isinstance(result["messages"][0], RemoveMessage)
+
+
+async def test_or_trigger_conditions_with_and_clauses_async() -> None:
+    """OR across multiple AND clauses via the async `abefore_model` path."""
+    middleware = SummarizationMiddleware(
+        model=FakeToolCallingModel(),
+        trigger=[
+            {"tokens": 5000, "messages": 3},
+            {"tokens": 3000, "messages": 6},
+        ],
+        keep=("messages", 2),
+    )
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(4)])
+
+    # First clause met (tokens = 5500, messages = 4) -> should summarize.
+    def token_counter_5500(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 5500
+
+    middleware.token_counter = token_counter_5500
+    result = await middleware.abefore_model(state, Runtime())
+    assert result is not None, "Should summarize when first OR clause is met"
+
+    # Neither clause fully met (tokens = 4500, messages = 4) -> should not summarize.
+    def token_counter_4500(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 4500
+
+    middleware.token_counter = token_counter_4500
+    result = await middleware.abefore_model(state, Runtime())
+    assert result is None, "Should not summarize when no complete clause is met"
+
+
+def test_backward_compatibility_tuple_trigger() -> None:
+    """Test backward compatibility with existing tuple-based triggers."""
+    model = FakeToolCallingModel()
+
+    # Single tuple trigger
+    middleware_single = SummarizationMiddleware(
+        model=model,
+        trigger=("tokens", 1000),
+        keep=("messages", 1),
+    )
+
+    def token_counter_high(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 1500
+
+    middleware_single.token_counter = token_counter_high
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(3)])
+    result = middleware_single.before_model(state, Runtime())
+    assert result is not None, "Single tuple trigger should work"
+
+    # List of tuples trigger
+    middleware_list = SummarizationMiddleware(
+        model=model,
+        trigger=[("tokens", 1000), ("messages", 5)],
+        keep=("messages", 2),
+    )
+
+    # Should trigger with high tokens (first condition met)
+    middleware_list.token_counter = token_counter_high
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(3)])
+    result = middleware_list.before_model(state, Runtime())
+    assert result is not None, "List of tuples should trigger when any condition met"
+
+    # Should trigger with many messages (second condition met)
+    def token_counter_low(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 100
+
+    middleware_list.token_counter = token_counter_low
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(6)])
+    result = middleware_list.before_model(state, Runtime())
+    assert result is not None, "List of tuples should trigger when second condition met"
+
+
+def test_mixed_and_or_conditions() -> None:
+    """Test mixing dict (AND) and tuple (single condition) triggers in a list (OR)."""
+    model = FakeToolCallingModel()
+
+    # (tokens >= 4000 AND messages >= 10) OR (messages >= 50)
+    middleware = SummarizationMiddleware(
+        model=model,
+        trigger=[
+            {"tokens": 4000, "messages": 10},
+            ("messages", 50),
+        ],
+        keep=("messages", 5),
+    )
+
+    # Test case 1: First AND clause met
+    def token_counter_high(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 4500
+
+    middleware.token_counter = token_counter_high
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(12)])
+    result = middleware.before_model(state, Runtime())
+    assert result is not None, "Should trigger when AND clause is met"
+
+    # Test case 2: Second simple condition met
+    def token_counter_low(_messages: Iterable[MessageLikeRepresentation]) -> int:
+        return 1000
+
+    middleware.token_counter = token_counter_low
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(55)])
+    result = middleware.before_model(state, Runtime())
+    assert result is not None, "Should trigger when simple messages condition is met"
+
+    # Test case 3: Neither condition met
+    middleware.token_counter = token_counter_low
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(8)])
+    result = middleware.before_model(state, Runtime())
+    assert result is None, "Should not trigger when no condition is met"
+
+
+def test_fraction_in_and_trigger() -> None:
+    """Test using fraction threshold in AND conditions."""
+    # Create middleware with AND condition: fraction >= 0.8 AND messages >= 5
+    middleware = SummarizationMiddleware(
+        model=ProfileChatModel(),
+        trigger={"fraction": 0.8, "messages": 5},
+        keep=("messages", 2),
+    )
+
+    def token_counter(messages: Iterable[MessageLikeRepresentation]) -> int:
+        return len(list(messages)) * 200  # Each message = 200 tokens
+
+    middleware.token_counter = token_counter
+
+    # Test case 1: Both conditions met
+    # 5 messages * 200 = 1000 tokens (profile max is 1000)
+    # 1000 / 1000 = 1.0 >= 0.8  AND messages = 5 >= 5
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(5)])
+    result = middleware.before_model(state, Runtime())
+    assert result is not None, "Should trigger when both fraction and messages conditions met"
+
+    # Test case 2: Only messages condition met
+    # 3 messages * 200 = 600 tokens
+    # 600 / 1000 = 0.6 < 0.8 and messages = 3 < 5
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(3)])
+    result = middleware.before_model(state, Runtime())
+    assert result is None, "Should not trigger when neither condition is fully met"
+
+    # Test case 3: High fraction but not enough messages
+    # 4 messages * 200 = 800 tokens
+    # 800 / 1000 = 0.8 >= 0.8 but messages = 4 < 5
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(4)])
+    result = middleware.before_model(state, Runtime())
+    assert result is None, "Should not trigger when only fraction condition is met"
+
+
+def test_trigger_validation_errors() -> None:
+    """Test validation errors for invalid trigger configurations."""
+    model = FakeToolCallingModel()
+
+    # Invalid metric name
+    with pytest.raises(ValueError, match="Unsupported trigger metric"):
+        SummarizationMiddleware(
+            model=model,
+            trigger={"invalid_metric": 100},  # type: ignore[arg-type]
+        )
+
+    # Invalid fraction value (> 1) — shares the tuple path's message via
+    # `_validate_context_size`.
+    with pytest.raises(ValueError, match="Fractional trigger values must be between 0 and 1"):
+        SummarizationMiddleware(
+            model=model,
+            trigger={"fraction": 1.5},
+        )
+
+    # Invalid fraction value (<= 0)
+    with pytest.raises(ValueError, match="Fractional trigger values must be between 0 and 1"):
+        SummarizationMiddleware(
+            model=model,
+            trigger={"fraction": 0},
+        )
+
+    # Invalid token threshold (<= 0)
+    with pytest.raises(ValueError, match="trigger thresholds must be greater than 0"):
+        SummarizationMiddleware(
+            model=model,
+            trigger={"tokens": 0},
+        )
+
+    # Invalid message threshold (<= 0)
+    with pytest.raises(ValueError, match="trigger thresholds must be greater than 0"):
+        SummarizationMiddleware(
+            model=model,
+            trigger={"messages": -5},
+        )
+
+    # Non-numeric fraction value
+    with pytest.raises(ValueError, match="Fraction trigger values must be numeric"):
+        SummarizationMiddleware(
+            model=model,
+            trigger={"fraction": "invalid"},  # type: ignore[arg-type]
+        )
+
+    # Float value for an integer metric is rejected (no silent truncation)
+    with pytest.raises(ValueError, match="tokens trigger values must be integers"):
+        SummarizationMiddleware(
+            model=model,
+            trigger={"tokens": 1000.5},  # type: ignore[arg-type]
+        )
+
+    # Numeric string for an integer metric is rejected (no silent coercion)
+    with pytest.raises(ValueError, match="messages trigger values must be integers"):
+        SummarizationMiddleware(
+            model=model,
+            trigger={"messages": "10"},  # type: ignore[arg-type]
+        )
+
+    # Boolean is rejected (bool is an int subclass)
+    with pytest.raises(ValueError, match="messages trigger value must be numeric"):
+        SummarizationMiddleware(
+            model=model,
+            trigger={"messages": True},
+        )
+
+    # Invalid list item type
+    with pytest.raises(TypeError, match="Unsupported trigger item type"):
+        SummarizationMiddleware(
+            model=model,
+            trigger=["invalid"],  # type: ignore[list-item]
+        )
+
+    # Unsupported top-level trigger type (not a tuple, dict, or list)
+    with pytest.raises(TypeError, match="Unsupported trigger type"):
+        SummarizationMiddleware(
+            model=model,
+            trigger="foo",  # type: ignore[arg-type]
+        )
+
+
+def test_empty_and_condition() -> None:
+    """An empty dict trigger clause is rejected (no metrics to evaluate).
+
+    Without this guard an empty clause would vacuously match and summarize on every
+    invocation, which is almost never what a caller intends.
+    """
+    model = FakeToolCallingModel()
+
+    with pytest.raises(ValueError, match="at least one of"):
+        SummarizationMiddleware(
+            model=model,
+            trigger={},
+        )
+
+    # An empty clause inside a list is rejected for the same reason.
+    with pytest.raises(ValueError, match="at least one of"):
+        SummarizationMiddleware(
+            model=model,
+            trigger=[{"tokens": 1000}, {}],
+        )
+
+
+def test_empty_list_trigger_never_summarizes() -> None:
+    """An empty trigger list normalizes to no conditions and never summarizes."""
+    middleware = SummarizationMiddleware(
+        model=FakeToolCallingModel(),
+        trigger=[],
+        token_counter=lambda _: 10_000,
+    )
+    assert middleware._trigger_conditions == []
+    state = AgentState(messages=[HumanMessage(content=str(i)) for i in range(50)])
+    assert middleware.before_model(state, Runtime()) is None
+
+
+def test_reported_tokens_satisfy_tokens_within_and_clause() -> None:
+    """Provider-reported tokens can satisfy the `tokens` metric inside an AND clause.
+
+    The computed token count is below the threshold, so the clause only triggers if the
+    reported-token fallback is honored *within* the AND evaluation (not just for bare
+    single-metric tuples).
+    """
+    middleware = SummarizationMiddleware(
+        model=ProfileProviderChatModel(),
+        trigger={"tokens": 10_000, "messages": 2},
+        keep=("messages", 1),
+        token_counter=lambda _: 0,
+    )
+    messages: list[AnyMessage] = [
+        HumanMessage(content="hello"),
+        AIMessage(
+            content="hi",
+            response_metadata={"model_provider": "mock"},
+            usage_metadata={
+                "input_tokens": 9_000,
+                "output_tokens": 1_001,
+                "total_tokens": 10_001,
+            },
+        ),
+    ]
+    # Computed tokens (0) are below threshold, but reported tokens (10_001) clear it and
+    # message count (2) meets its threshold -> clause satisfied.
+    assert middleware._should_summarize(messages, 0)
+
+    # Drop the reported count below the threshold -> tokens metric unmet -> no summarize.
+    messages_low: list[AnyMessage] = [
+        HumanMessage(content="hello"),
+        AIMessage(
+            content="hi",
+            response_metadata={"model_provider": "mock"},
+            usage_metadata={
+                "input_tokens": 50,
+                "output_tokens": 50,
+                "total_tokens": 100,
+            },
+        ),
+    ]
+    assert not middleware._should_summarize(messages_low, 0)
+
+
+def test_three_metric_and_clause() -> None:
+    """All three metrics in a single clause must be met (AND), with no short-circuit."""
+    # Profile max is 1000 -> fraction 0.8 resolves to an 800-token threshold. The tokens
+    # threshold (100) is deliberately lower so `fraction` can be isolated as the binding
+    # constraint.
+    middleware = SummarizationMiddleware(
+        model=ProfileChatModel(),
+        trigger={"tokens": 100, "messages": 5, "fraction": 0.8},
+        keep=("messages", 2),
+    )
+    five: list[AnyMessage] = [HumanMessage(content=str(i)) for i in range(5)]
+    four: list[AnyMessage] = [HumanMessage(content=str(i)) for i in range(4)]
+
+    # All three met: tokens (800 >= 100), messages (5 >= 5), fraction (800 >= 800).
+    assert middleware._should_summarize(five, 800)
+
+    # fraction unmet: 500 < 800 threshold (tokens + messages still met).
+    assert not middleware._should_summarize(five, 500)
+
+    # messages unmet: 4 < 5 (tokens + fraction still met).
+    assert not middleware._should_summarize(four, 800)
+
+
+def test_tokens_and_fraction_and_clause() -> None:
+    """A clause combining `tokens` and `fraction` (no `messages`) is AND-evaluated."""
+    # Profile max is 1000 -> fraction 0.5 resolves to a 500-token threshold.
+    middleware = SummarizationMiddleware(
+        model=ProfileChatModel(),
+        trigger={"tokens": 300, "fraction": 0.5},
+        keep=("messages", 2),
+    )
+    messages: list[AnyMessage] = [HumanMessage(content="x")]
+
+    # Both met: 500 >= 300 tokens and 500 >= 500 fraction.
+    assert middleware._should_summarize(messages, 500)
+
+    # fraction unmet: 400 < 500 (tokens still met at 400 >= 300).
+    assert not middleware._should_summarize(messages, 400)
+
+    # Both unmet.
+    assert not middleware._should_summarize(messages, 200)
+
+
 def test_create_summary_uses_get_buffer_string_format() -> None:
     """Test that `_create_summary` formats messages using `get_buffer_string`.
 
@@ -1107,7 +2049,7 @@ def test_create_summary_uses_get_buffer_string_format() -> None:
             content="Let me check the weather for you.",
             tool_calls=[{"name": "get_weather", "args": {"city": "NYC"}, "id": "call_123"}],
             usage_metadata={"input_tokens": 50, "output_tokens": 30, "total_tokens": 80},
-            response_metadata={"model": "gpt-4", "finish_reason": "tool_calls"},
+            response_metadata={"model": OPENAI_TEST_MODEL, "finish_reason": "tool_calls"},
         ),
         ToolMessage(
             content="72F and sunny",
@@ -1121,7 +2063,7 @@ def test_create_summary_uses_get_buffer_string_format() -> None:
                 "output_tokens": 25,
                 "total_tokens": 125,
             },
-            response_metadata={"model": "gpt-4", "finish_reason": "stop"},
+            response_metadata={"model": OPENAI_TEST_MODEL, "finish_reason": "stop"},
         ),
     ]
 
@@ -1144,6 +2086,78 @@ def test_create_summary_uses_get_buffer_string_format() -> None:
         f"str(messages) should produce significantly more tokens. "
         f"Got ratio {str_ratio:.2f}x (expected > 1.5)"
     )
+
+
+class PromptCapturingModel(BaseChatModel):
+    """Mock model that captures the prompt input passed to invoke/ainvoke."""
+
+    captured_inputs: list[LanguageModelInput] = Field(default_factory=list, exclude=True)
+
+    @override
+    def invoke(
+        self,
+        input: LanguageModelInput,
+        config: RunnableConfig | None = None,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> AIMessage:
+        self.captured_inputs.append(input)
+        return AIMessage(content="Summary")
+
+    @override
+    async def ainvoke(
+        self,
+        input: LanguageModelInput,
+        config: RunnableConfig | None = None,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> AIMessage:
+        self.captured_inputs.append(input)
+        return AIMessage(content="Summary")
+
+    @override
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: CallbackManagerForLLMRun | None = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        return ChatResult(generations=[ChatGeneration(message=AIMessage(content="Summary"))])
+
+    @property
+    def _llm_type(self) -> str:
+        return "prompt-capturing"
+
+
+@pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
+async def test_create_summary_preserves_image_urls(use_async: bool) -> None:  # noqa: FBT001
+    """Test that URL-backed image content is serialized into the summary prompt."""
+    model = PromptCapturingModel()
+    middleware = SummarizationMiddleware(model=model, trigger=("tokens", 1000))
+    image_url = "https://example.com/shared-image.png"
+    messages: list[AnyMessage] = [
+        HumanMessage(
+            content=[
+                {"type": "text", "text": "What is in this image?"},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ]
+        ),
+        AIMessage(content="The image shows a cat."),
+    ]
+
+    if use_async:
+        summary = await middleware._acreate_summary(messages)
+    else:
+        summary = middleware._create_summary(messages)
+
+    assert summary == "Summary"
+    prompt = model.captured_inputs[0]
+    assert isinstance(prompt, str)
+    # Preserve the URL in the serialized history passed to the summarizer.
+    assert image_url in prompt
 
 
 @pytest.mark.requires("langchain_anthropic")
@@ -1224,21 +2238,32 @@ def test_usage_metadata_trigger() -> None:
 
 
 def test_provider_matches() -> None:
-    """Direct equality matches, plus Bedrock aliases under amazon_bedrock."""
+    """Direct equality matches, plus provider aliases (Bedrock, Mantle)."""
     assert _provider_matches("anthropic", "anthropic")
     assert _provider_matches("openai", "openai")
     # Bedrock chat models tag messages with model_provider="bedrock" or
     # "bedrock_converse" but trace under ls_provider="amazon_bedrock".
     assert _provider_matches("bedrock", "amazon_bedrock")
     assert _provider_matches("bedrock_converse", "amazon_bedrock")
+    # ChatOpenAIMantle tags messages with model_provider="openai" but traces
+    # under ls_provider="openai-mantle".
+    assert _provider_matches("openai", "openai-mantle")
     # Non-matches
     assert not _provider_matches("openai", "anthropic")
     assert not _provider_matches("bedrock", "anthropic")
+    assert not _provider_matches("anthropic", "openai-mantle")
     assert not _provider_matches("anthropic", None)
 
 
-class _MockBedrockChatModel(BaseChatModel):
-    """Mock model that mimics ChatBedrockConverse's ls_provider for tracing."""
+class _MockAliasedProviderChatModel(BaseChatModel):
+    """Mock model whose ls_provider differs from its messages' model_provider.
+
+    Mimics chat models (e.g. ChatBedrockConverse, ChatOpenAIMantle,
+    ChatAnthropicMantle) that trace under an ls_provider aliased in
+    ``_LS_PROVIDER_ALIASES``.
+    """
+
+    ls_provider: str = "amazon_bedrock"
 
     @override
     def _generate(
@@ -1252,21 +2277,33 @@ class _MockBedrockChatModel(BaseChatModel):
 
     @property
     def _llm_type(self) -> str:
-        return "amazon_bedrock_converse_chat"
+        return "mock_aliased_provider_chat"
 
     @override
     def _get_ls_params(self, stop: list[str] | None = None, **kwargs: Any) -> LangSmithParams:
-        return LangSmithParams(ls_provider="amazon_bedrock", ls_model_type="chat")
+        return LangSmithParams(ls_provider=self.ls_provider, ls_model_type="chat")
 
 
-def test_reported_tokens_trigger_for_bedrock_converse() -> None:
-    """Bedrock messages should satisfy the reported-token check.
+@pytest.mark.parametrize(
+    ("ls_provider", "model_provider"),
+    [
+        ("amazon_bedrock", "bedrock_converse"),
+        ("openai-mantle", "openai"),
+        ("anthropic-mantle", "anthropic"),
+    ],
+)
+def test_reported_tokens_trigger_for_aliased_provider(
+    ls_provider: str, model_provider: str
+) -> None:
+    """Aliased-provider messages should satisfy the reported-token check.
 
-    Despite the model_provider/ls_provider mismatch (bedrock_converse vs.
-    amazon_bedrock), the reported-token check should still trigger summarization.
+    Despite the model_provider/ls_provider mismatch (e.g. bedrock_converse vs.
+    amazon_bedrock, openai vs. openai-mantle, or anthropic vs.
+    anthropic-mantle), the reported-token check should still trigger
+    summarization.
     """
     middleware = SummarizationMiddleware(
-        model=_MockBedrockChatModel(),
+        model=_MockAliasedProviderChatModel(ls_provider=ls_provider),
         trigger=("tokens", 10_000),
         keep=("messages", 4),
     )
@@ -1274,7 +2311,7 @@ def test_reported_tokens_trigger_for_bedrock_converse() -> None:
         HumanMessage(content="msg1"),
         AIMessage(
             content="msg2",
-            response_metadata={"model_provider": "bedrock_converse"},
+            response_metadata={"model_provider": model_provider},
             usage_metadata={
                 "input_tokens": 7500,
                 "output_tokens": 2501,
@@ -1290,7 +2327,7 @@ def test_reported_tokens_trigger_for_bedrock_converse() -> None:
         HumanMessage(content="msg1"),
         AIMessage(
             content="msg2",
-            response_metadata={"model_provider": "anthropic"},
+            response_metadata={"model_provider": "some-other-provider"},
             usage_metadata={
                 "input_tokens": 7500,
                 "output_tokens": 2501,
@@ -1299,6 +2336,30 @@ def test_reported_tokens_trigger_for_bedrock_converse() -> None:
         ),
     ]
     assert not middleware._should_summarize(messages_other_provider, 0)
+
+
+def test_reported_tokens_trigger_for_fraction() -> None:
+    """Fraction triggers should account for provider-reported token usage."""
+    middleware = SummarizationMiddleware(
+        model=ProfileProviderChatModel(),
+        trigger=("fraction", 0.8),
+        keep=("messages", 4),
+        token_counter=lambda _: 0,
+    )
+    messages: list[AnyMessage] = [
+        HumanMessage(content="msg1"),
+        AIMessage(
+            content="msg2",
+            response_metadata={"model_provider": "mock"},
+            usage_metadata={
+                "input_tokens": 750,
+                "output_tokens": 51,
+                "total_tokens": 801,
+            },
+        ),
+    ]
+
+    assert middleware._should_summarize(messages, 0)
 
 
 class ConfigCapturingModel(BaseChatModel):
@@ -1346,13 +2407,7 @@ class ConfigCapturingModel(BaseChatModel):
 
 
 @pytest.mark.parametrize("use_async", [False, True], ids=["sync", "async"])
-async def test_create_summary_passes_lc_source_metadata(use_async: bool) -> None:  # noqa: FBT001
-    """Test that summary creation passes `lc_source` metadata to the model.
-
-    When called outside a LangGraph runnable context, `get_config()` raises
-    `RuntimeError`. The middleware catches this and still passes the `lc_source`
-    metadata to the model.
-    """
+async def test_create_summary_marks_its_call_internal(use_async: bool) -> None:  # noqa: FBT001
     model = ConfigCapturingModel()
     model.captured_configs = []  # Reset for this test
     middleware = SummarizationMiddleware(model=model, trigger=("tokens", 1000))
@@ -1369,3 +2424,340 @@ async def test_create_summary_passes_lc_source_metadata(use_async: bool) -> None
     assert config is not None
     assert "metadata" in config
     assert config["metadata"]["lc_source"] == "summarization"
+    assert (
+        config["metadata"][INTERNAL_CALL_METADATA_KEY]
+        == _internal_call_metadata()[INTERNAL_CALL_METADATA_KEY]
+    )
+    assert TAG_NOSTREAM in config["tags"]
+
+
+class TestSummarizationStreamingEndToEnd:
+    """End-to-end: a real summarization call must not leak into `run.messages`."""
+
+    async def test_summarization_call_excluded_from_messages_projection(self) -> None:
+        """Drives `create_agent` with a triggered summarization mid-run.
+
+        Uses `GenericFakeChatModel` for both the main agent and the
+        summarizer (it actually streams via `_astream`, unlike
+        `FakeToolCallingModel`), then asserts `run.messages` carries no
+        stream of the summarizer's own output.
+        """
+        main_model = GenericFakeChatModel(messages=iter([AIMessage(content="Final answer.")]))
+        summarizer_model = GenericFakeChatModel(
+            messages=iter([AIMessage(content="Summary of prior turns.")])
+        )
+        middleware = SummarizationMiddleware(
+            model=summarizer_model, trigger=("messages", 1), keep=("messages", 1)
+        )
+
+        agent = create_agent(model=main_model, tools=[], middleware=[middleware])
+
+        run = await agent.astream_events(
+            {
+                "messages": [
+                    HumanMessage("hi"),
+                    HumanMessage("there"),
+                    HumanMessage("again"),
+                ]
+            },
+            version="v3",
+        )
+
+        texts: list[str] = []
+        async for msg in run.messages:
+            text = ""
+            async for chunk in msg.text:
+                text += chunk
+            texts.append(text)
+
+        assert "Summary of prior turns." not in texts
+
+
+def test_summary_call_stays_off_the_messages_stream() -> None:
+    summarizer = GenericFakeChatModel(messages=iter([AIMessage(content="SUMMARY-TEXT")]))
+    middleware = SummarizationMiddleware(
+        model=summarizer, trigger=("messages", 3), keep=("messages", 1)
+    )
+    agent = create_agent(
+        model=GenericFakeChatModel(messages=iter([AIMessage(content="Final answer.")])),
+        middleware=[middleware],
+    )
+
+    parts = [
+        part
+        for part, _ in agent.stream(
+            {"messages": [HumanMessage("hi"), AIMessage("hello"), HumanMessage("again")]},
+            stream_mode="messages",
+        )
+    ]
+
+    assert any("SUMMARY-TEXT" in part.text for part in parts if isinstance(part, HumanMessage))
+    assert "".join(part.text for part in parts if isinstance(part, AIMessage)) == "Final answer."
+
+
+def test_summarizer_replaces_model_call() -> None:
+    """A `summarizer` writes the summary; the model and `summary_prompt` are not used."""
+    received: list[list[AnyMessage]] = []
+
+    def summarizer(messages: list[AnyMessage]) -> str:
+        received.append(messages)
+        return "  Custom summary  "
+
+    middleware = SummarizationMiddleware(
+        model=_AlwaysFailingModel(),
+        trigger=("messages", 3),
+        keep=("messages", 1),
+        summary_prompt="unused {messages}",
+        summarizer=summarizer,
+    )
+    messages: list[AnyMessage] = [
+        HumanMessage(content="hi", id="h0"),
+        AIMessage(content="hello", id="a0"),
+        HumanMessage(content="how are you", id="h1"),
+    ]
+
+    result = middleware.before_model(AgentState[Any](messages=messages), Runtime())
+
+    assert result is not None
+    assert received == [messages[:2]]
+    assert isinstance(result["messages"][1], HumanMessage)
+    assert result["messages"][1].text.endswith("Custom summary")
+    assert result["messages"][2:] == messages[2:]
+
+
+def test_summarizer_receives_trimmed_messages() -> None:
+    """The summarizer sees the messages after `trim_tokens_to_summarize` is applied."""
+    received: list[list[AnyMessage]] = []
+
+    def summarizer(messages: list[AnyMessage]) -> str:
+        received.append(messages)
+        return "summary"
+
+    middleware = SummarizationMiddleware(
+        model=MockChatModel(), trim_tokens_to_summarize=None, summarizer=summarizer
+    )
+    messages: list[AnyMessage] = [HumanMessage(content=str(i)) for i in range(5)]
+    with patch.object(middleware, "_trim_messages_for_summary", return_value=messages[-2:]) as trim:
+        assert middleware._create_summary(messages) == "summary"
+
+    trim.assert_called_once_with(messages)
+    assert received == [messages[-2:]]
+
+
+def test_summarizer_accepts_runnable_and_gets_summary_call_config() -> None:
+    """A `Runnable` summarizer is invoked with the summary call's config."""
+    configs: list[RunnableConfig] = []
+
+    def summarize(messages: list[AnyMessage], config: RunnableConfig) -> str:
+        configs.append(config)
+        return get_buffer_string(messages)
+
+    middleware = SummarizationMiddleware(
+        model=_AlwaysFailingModel(), summarizer=RunnableLambda(summarize)
+    )
+
+    assert middleware._create_summary([HumanMessage(content="hi")]) == "Human: hi"
+    metadata = configs[0]["metadata"]
+    assert metadata["lc_source"] == "summarization"
+    assert (
+        metadata[INTERNAL_CALL_METADATA_KEY]
+        == _internal_call_metadata()[INTERNAL_CALL_METADATA_KEY]
+    )
+    assert TAG_NOSTREAM in configs[0]["tags"]
+
+
+async def test_summarizer_async() -> None:
+    """Async invocation uses the summarizer's async implementation."""
+
+    async def summarize(messages: list[AnyMessage]) -> str:
+        return f"{len(messages)} messages"
+
+    middleware = SummarizationMiddleware(
+        model=_AlwaysFailingModel(),
+        trigger=("messages", 3),
+        keep=("messages", 1),
+        summarizer=summarize,
+    )
+    messages: list[AnyMessage] = [
+        HumanMessage(content="hi", id="h0"),
+        AIMessage(content="hello", id="a0"),
+        HumanMessage(content="how are you", id="h1"),
+    ]
+
+    result = await middleware.abefore_model(AgentState[Any](messages=messages), Runtime())
+
+    assert result is not None
+    assert result["messages"][1].text.endswith("2 messages")
+
+
+def test_summarizer_errors_propagate() -> None:
+    """Errors raised by the summarizer propagate and leave history untouched."""
+
+    def summarizer(_: list[AnyMessage]) -> str:
+        msg = "summarizer down"
+        raise RuntimeError(msg)
+
+    middleware = SummarizationMiddleware(
+        model=MockChatModel(),
+        trigger=("messages", 2),
+        keep=("messages", 1),
+        summarizer=summarizer,
+    )
+    messages: list[AnyMessage] = [
+        HumanMessage(content="hi", id="h0"),
+        AIMessage(content="hello", id="a0"),
+    ]
+    state = AgentState[Any](messages=messages)
+
+    with pytest.raises(RuntimeError, match="summarizer down"):
+        middleware.before_model(state, Runtime())
+    assert state["messages"] == messages
+
+
+def test_summarizer_empty_history_skips_summarizer() -> None:
+    """The built-in empty-history message is returned without calling the summarizer."""
+
+    def summarizer(_: list[AnyMessage]) -> str:
+        msg = "should not be called"
+        raise AssertionError(msg)
+
+    middleware = SummarizationMiddleware(model=MockChatModel(), summarizer=summarizer)
+
+    assert middleware._create_summary([]) == "No previous conversation history."
+
+
+def test_chat_model_summarizer_uses_summary_prompt() -> None:
+    """A chat model `summarizer` writes summaries with `summary_prompt`; `model` isn't called."""
+    summary_model = _OverflowingModel(max_chars=1_000_000)
+    middleware = SummarizationMiddleware(
+        model=_AlwaysFailingModel(),
+        summary_prompt="Summarize this: {messages}",
+        summarizer=summary_model,
+    )
+
+    assert middleware._create_summary([HumanMessage(content="hi")]) == "Summary."
+    assert len(summary_model.prompts) == 1
+    assert summary_model.prompts[0].startswith("Summarize this: ")
+    assert "hi" in summary_model.prompts[0]
+    assert middleware.summarizer is None
+
+
+async def test_chat_model_summarizer_async() -> None:
+    summary_model = _OverflowingModel(max_chars=1_000_000)
+    middleware = SummarizationMiddleware(model=_AlwaysFailingModel(), summarizer=summary_model)
+
+    assert await middleware._acreate_summary([HumanMessage(content="hi")]) == "Summary."
+    assert len(summary_model.prompts) == 1
+
+
+def test_chat_model_summarizer_keeps_profile_of_model() -> None:
+    """Fractional limits still come from `model`'s profile, not the summarizer's."""
+    summary_model = _OverflowingModel(max_chars=1_000_000)
+    middleware = SummarizationMiddleware(
+        model=ProfileChatModel(),
+        trigger=("fraction", 0.5),
+        summarizer=summary_model,
+    )
+
+    assert middleware._get_profile_limits() == 1000
+    assert middleware.model is not summary_model
+
+
+def test_string_summarizer_is_resolved_with_init_chat_model() -> None:
+    summary_model = _OverflowingModel(max_chars=1_000_000)
+    with patch(
+        "langchain.agents.middleware.summarization.init_chat_model",
+        return_value=summary_model,
+    ) as init:
+        middleware = SummarizationMiddleware(
+            model=_AlwaysFailingModel(), summarizer="openai:gpt-5-mini"
+        )
+
+    init.assert_called_once_with("openai:gpt-5-mini")
+    assert middleware._create_summary([HumanMessage(content="hi")]) == "Summary."
+
+
+def test_chat_model_summarizer_does_not_retry_non_retryable_errors() -> None:
+    class AuthFailingModel(BaseChatModel):
+        attempts: int = 0
+
+        @override
+        def _generate(
+            self,
+            messages: list[BaseMessage],
+            stop: list[str] | None = None,
+            run_manager: CallbackManagerForLLMRun | None = None,
+            **kwargs: Any,
+        ) -> ChatResult:
+            self.attempts += 1
+            msg = "invalid api key"
+            raise ModelAuthenticationError(msg)
+
+        @property
+        def _llm_type(self) -> str:
+            return "mock"
+
+    summary_model = AuthFailingModel()
+    middleware = SummarizationMiddleware(model=MockChatModel(), summarizer=summary_model)
+    middleware._summary_model.wait_exponential_jitter = False  # type: ignore[attr-defined]
+
+    with pytest.raises(ModelAuthenticationError):
+        middleware._create_summary([HumanMessage(content="hi")])
+    assert summary_model.attempts == 1
+
+
+def test_chat_model_summarizer_overflow_budget_uses_summarizer_profile() -> None:
+    """The overflow retry is sized to the summary model's context window."""
+    uncapped = _OverflowingModel(max_chars=25_000)
+    SummarizationMiddleware(
+        model=MockChatModel(), trim_tokens_to_summarize=None, summarizer=uncapped
+    )._create_summary(_long_history())
+
+    capped = _OverflowingModel(max_chars=25_000, profile=ModelProfile(max_input_tokens=1000))
+    middleware = SummarizationMiddleware(
+        model=MockChatModel(), trim_tokens_to_summarize=None, summarizer=capped
+    )
+
+    assert middleware._create_summary(_long_history()) == "Summary."
+    assert len(capped.prompts) == 2
+    assert "turn-9" in capped.prompts[1]
+    assert len(capped.prompts[1]) < len(uncapped.prompts[1])
+
+
+def test_summarizer_non_str_return_raises_type_error() -> None:
+    middleware = SummarizationMiddleware(
+        model=MockChatModel(),
+        summarizer=lambda _: AIMessage(content="not a str"),  # type: ignore[arg-type]
+    )
+
+    with pytest.raises(TypeError, match="`summarizer` must return a str, got AIMessage"):
+        middleware._create_summary([HumanMessage(content="hi")])
+
+
+async def test_summarizer_non_str_return_raises_type_error_async() -> None:
+    async def summarize(_: list[AnyMessage]) -> Any:
+        return None
+
+    middleware = SummarizationMiddleware(model=MockChatModel(), summarizer=summarize)
+
+    with pytest.raises(TypeError, match="`summarizer` must return a str, got NoneType"):
+        await middleware._acreate_summary([HumanMessage(content="hi")])
+
+
+async def test_sync_summarizer_on_async_path() -> None:
+    def summarize(messages: list[AnyMessage]) -> str:
+        return f"{len(messages)} messages"
+
+    middleware = SummarizationMiddleware(model=_AlwaysFailingModel(), summarizer=summarize)
+
+    assert await middleware._acreate_summary([HumanMessage(content="hi")]) == "1 messages"
+
+
+def test_async_summarizer_on_sync_path_raises() -> None:
+    async def summarize(_: list[AnyMessage]) -> str:
+        return "summary"
+
+    middleware = SummarizationMiddleware(model=MockChatModel(), summarizer=summarize)
+
+    with pytest.raises(TypeError, match="coroutine function synchronously"):
+        middleware._create_summary([HumanMessage(content="hi")])

@@ -1,7 +1,6 @@
 """Module that contains tests for runnable.astream_events API."""
 
 import asyncio
-import sys
 from collections.abc import AsyncIterator, Mapping, Sequence
 from itertools import cycle
 from typing import Any, cast
@@ -33,6 +32,16 @@ from langchain_core.runnables.history import RunnableWithMessageHistory
 from langchain_core.runnables.schema import StreamEvent
 from langchain_core.tools import tool
 from tests.unit_tests.stubs import _any_id_ai_message, _any_id_ai_message_chunk
+
+# This module intentionally exercises `astream_events(version="v1")` and the
+# history wrapper to preserve compatibility coverage for those deprecated paths.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:astream_events version='v1' is deprecated. Use version='v2' or "
+    "astream instead.:langchain_core._api.deprecation.LangChainDeprecationWarning",
+    "ignore:RunnableWithMessageHistory is deprecated. Use LangGraph's built-in "
+    "persistence instead.:"
+    "langchain_core._api.deprecation.LangChainDeprecationWarning",
+)
 
 
 def _with_nulled_run_id(events: Sequence[StreamEvent]) -> list[StreamEvent]:
@@ -78,7 +87,7 @@ def _assert_events_equal_allow_superset_metadata(
 async def test_event_stream_with_simple_function_tool() -> None:
     """Test the event stream with a function and tool."""
 
-    def foo(_: int) -> dict:
+    def foo(_: int) -> dict[str, Any]:
         """Foo."""
         return {"x": 5}
 
@@ -552,8 +561,6 @@ async def test_astream_events_from_model() -> None:
 
     @RunnableLambda
     def i_dont_stream(value: Any, config: RunnableConfig) -> Any:
-        if sys.version_info >= (3, 11):
-            return model.invoke(value)
         return model.invoke(value, config)
 
     events = await _collect_events(i_dont_stream.astream_events("hello", version="v1"))
@@ -684,8 +691,6 @@ async def test_astream_events_from_model() -> None:
 
     @RunnableLambda
     async def ai_dont_stream(value: Any, config: RunnableConfig) -> Any:
-        if sys.version_info >= (3, 11):
-            return await model.ainvoke(value)
         return await model.ainvoke(value, config)
 
     events = await _collect_events(ai_dont_stream.astream_events("hello", version="v1"))
@@ -1076,12 +1081,14 @@ async def test_event_streaming_with_tools() -> None:
         return "world"
 
     @tool
-    def with_parameters(x: int, y: str) -> dict:
+    def with_parameters(x: int, y: str) -> dict[str, Any]:
         """A tool that does nothing."""
         return {"x": x, "y": y}
 
     @tool
-    def with_parameters_and_callbacks(x: int, y: str, callbacks: Callbacks) -> dict:
+    def with_parameters_and_callbacks(
+        x: int, y: str, callbacks: Callbacks
+    ) -> dict[str, Any]:
         """A tool that does nothing."""
         _ = callbacks
         return {"x": x, "y": y}
@@ -2134,11 +2141,6 @@ async def test_async_in_async_stream_lambdas() -> None:
     _assert_events_equal_allow_superset_metadata(events, EXPECTED_EVENTS)
 
 
-@pytest.mark.xfail(
-    reason="This test is failing due to missing functionality."
-    "Need to implement logic in _transform_stream_with_config that mimics the async "
-    "variant that uses tap_output_iter"
-)
 async def test_sync_in_sync_lambdas() -> None:
     """Test invoking nested runnable lambda."""
 

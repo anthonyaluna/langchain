@@ -169,3 +169,24 @@ def test_hf_token_fallback_is_used_without_serialization(
     assert mock_async_client.call_args.kwargs["api_key"] == api_token
     assert api_token not in repr(model)
     assert api_token not in str(dumpd(model))
+
+
+@patch("huggingface_hub.AsyncInferenceClient")
+@patch("huggingface_hub.InferenceClient")
+def test_api_token_not_in_repr_or_serialized(
+    mock_inference_client: MagicMock,
+    mock_async_client: MagicMock,
+) -> None:
+    """The token must not leak via `repr`, which tracers receive as `serialized`."""
+    mock_inference_client.return_value = MagicMock()
+    mock_async_client.return_value = MagicMock()
+
+    llm = HuggingFaceEndpoint(  # type: ignore[call-arg]
+        endpoint_url="https://abc.huggingface.co/inference",
+        huggingfacehub_api_token="hf_secret_token",  # noqa: S106
+    )
+
+    assert "hf_secret_token" not in repr(llm)
+    assert "hf_secret_token" not in str(llm._serialized)
+    # Still handed to the client.
+    assert mock_inference_client.call_args[1]["api_key"] == "hf_secret_token"

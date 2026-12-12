@@ -6,11 +6,16 @@ The transformer surfaces, on `run.subagents`, any nested run that carries an
 dispatches a nested `create_agent` from a tool, giving true end-to-end coverage.
 """
 
+# `run.tool_calls`/`run.subagents` are stream projections registered dynamically by
+# `create_agent` (via langgraph-prebuilt's `ToolCallTransformer` and langchain's
+# `SubagentTransformer`), not declared on langgraph's typed `GraphRunStream`
+# (langgraph#8389). The `# type: ignore[attr-defined]` below self-remove once
+# langgraph adds a `__getattr__` fallback (strict mode's `warn_unused_ignores`).
+
 from __future__ import annotations
 
-import sys
+from typing import cast
 
-import pytest
 from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
 from langgraph.prebuilt import ToolCallTransformer
@@ -38,7 +43,9 @@ def test_subagents_surfaces_named_subagent() -> None:
     def call_weather(city: str) -> str:
         """Call the weather agent."""
         result = weather_agent.invoke({"messages": [HumanMessage(f"weather in {city}")]})
-        return result["messages"][-1].text
+        # `invoke()` returns an untyped state, so `.text` is `Any`; it is really a
+        # `str` (`TextAccessor`), so narrow it to satisfy the `-> str` return type.
+        return cast("str", result["messages"][-1].text)
 
     supervisor = create_agent(
         model=_supervisor_model(),
@@ -60,19 +67,6 @@ def test_subagents_surfaces_named_subagent() -> None:
     assert handles[0].cause == {"type": "toolCall", "tool_call_id": "call_w"}
 
 
-@pytest.mark.skipif(
-    sys.version_info < (3, 11),
-    reason=(
-        "On Python <= 3.10, langchain-core does not automatically propagate "
-        "RunnableConfig into an async tool body (contextvar propagation across "
-        "`await` in tool execution requires 3.11+). Without it the nested "
-        "`ainvoke` is disconnected from the parent stream and never surfaces; "
-        "forwarding the parent config explicitly would instead overwrite the "
-        "subagent's bound `lc_agent_name` with the parent's. The async-lane "
-        "logic this test exercises is version-agnostic; the sync test covers "
-        "3.10."
-    ),
-)
 async def test_subagents_surfaces_named_subagent_async() -> None:
     """Async counterpart: the handle surfaces and reaches a terminal state.
 
@@ -85,7 +79,9 @@ async def test_subagents_surfaces_named_subagent_async() -> None:
     async def call_weather(city: str) -> str:
         """Call the weather agent."""
         result = await weather_agent.ainvoke({"messages": [HumanMessage(f"weather in {city}")]})
-        return result["messages"][-1].text
+        # `invoke()` returns an untyped state, so `.text` is `Any`; it is really a
+        # `str` (`TextAccessor`), so narrow it to satisfy the `-> str` return type.
+        return cast("str", result["messages"][-1].text)
 
     supervisor = create_agent(
         model=_supervisor_model(),
@@ -148,7 +144,9 @@ def test_unnamed_inner_agent_surfaces_with_inherited_name() -> None:
     def call_weather(city: str) -> str:
         """Call an unnamed inner agent."""
         result = inner_agent.invoke({"messages": [HumanMessage(f"weather in {city}")]})
-        return result["messages"][-1].text
+        # `invoke()` returns an untyped state, so `.text` is `Any`; it is really a
+        # `str` (`TextAccessor`), so narrow it to satisfy the `-> str` return type.
+        return cast("str", result["messages"][-1].text)
 
     supervisor = create_agent(
         model=_supervisor_model(),
@@ -183,7 +181,9 @@ def test_same_name_nested_agent_surfaced() -> None:
     def call_weather(city: str) -> str:
         """Call a same-named inner agent."""
         result = inner_agent.invoke({"messages": [HumanMessage(f"weather in {city}")]})
-        return result["messages"][-1].text
+        # `invoke()` returns an untyped state, so `.text` is `Any`; it is really a
+        # `str` (`TextAccessor`), so narrow it to satisfy the `-> str` return type.
+        return cast("str", result["messages"][-1].text)
 
     # The parent agent shares the inner agent's name.
     supervisor = create_agent(

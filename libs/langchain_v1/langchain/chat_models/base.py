@@ -18,7 +18,25 @@ from langchain_core.language_models import BaseChatModel, LanguageModelInput
 from langchain_core.messages import AIMessage, AnyMessage
 from langchain_core.prompt_values import ChatPromptValueConcrete, StringPromptValue
 from langchain_core.runnables import Runnable, RunnableConfig, ensure_config
+from langchain_core.utils._gateway import _apply_gateway_config
 from typing_extensions import override
+
+_LANGSMITH_GATEWAY_DEFAULT_BASE = "https://gateway.smith.langchain.com/v1"
+
+
+def _init_langsmith(cls: type[BaseChatModel], **kwargs: Any) -> BaseChatModel:
+    _apply_gateway_config(
+        kwargs,
+        cls,
+        base_url_field="openai_api_base",
+        api_key_field="openai_api_key",
+        provider_path="v1",
+        api_key_env=("LANGSMITH_GATEWAY_API_KEY", "LANGSMITH_API_KEY"),
+        default_base_url=_LANGSMITH_GATEWAY_DEFAULT_BASE,
+    )
+    kwargs["use_responses_api"] = True
+    return cls(**kwargs)
+
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator, Sequence
@@ -31,7 +49,6 @@ if TYPE_CHECKING:
 
 
 def _call(cls: type[BaseChatModel], **kwargs: Any) -> BaseChatModel:
-    # TODO: replace with operator.call when lower bounding to Python 3.11
     return cls(**kwargs)
 
 
@@ -43,6 +60,8 @@ _BUILTIN_PROVIDERS: dict[str, tuple[str, str, Callable[..., BaseChatModel]]] = {
     "baseten": ("langchain_baseten", "ChatBaseten", _call),
     "bedrock": ("langchain_aws", "ChatBedrock", _call),
     "bedrock_converse": ("langchain_aws", "ChatBedrockConverse", _call),
+    "bedrock_mantle_anthropic": ("langchain_aws", "ChatAnthropicMantle", _call),
+    "bedrock_mantle_openai": ("langchain_aws", "ChatOpenAIMantle", _call),
     "cohere": ("langchain_cohere", "ChatCohere", _call),
     "deepseek": ("langchain_deepseek", "ChatDeepSeek", _call),
     "fireworks": ("langchain_fireworks", "ChatFireworks", _call),
@@ -64,7 +83,9 @@ _BUILTIN_PROVIDERS: dict[str, tuple[str, str, Callable[..., BaseChatModel]]] = {
         "ChatWatsonx",
         lambda cls, model, **kwargs: cls(model_id=model, **kwargs),
     ),
+    "langsmith": ("langchain_openai", "ChatOpenAI", _init_langsmith),
     "litellm": ("langchain_litellm", "ChatLiteLLM", _call),
+    "meta": ("langchain_meta", "ChatMetaModel", _call),
     "mistralai": ("langchain_mistralai", "ChatMistralAI", _call),
     "nvidia": ("langchain_nvidia_ai_endpoints", "ChatNVIDIA", _call),
     "ollama": ("langchain_ollama", "ChatOllama", _call),
@@ -267,8 +288,8 @@ def init_chat_model(
             as a prefix on `model`.
 
             Equivalent to the prefix form — e.g.,
-            `model='claude-sonnet-4-5', model_provider='anthropic'` behaves
-            the same as `model='anthropic:claude-sonnet-4-5'`.
+            `model='claude-sonnet-5-5', model_provider='anthropic'` behaves
+            the same as `model='anthropic:claude-sonnet-5-5'`.
 
             Prefer the prefix form on `model` for most usage. Reach for this
             kwarg when:
@@ -290,6 +311,8 @@ def init_chat_model(
             - `anthropic_bedrock`       -> [`langchain-aws`](https://docs.langchain.com/oss/python/integrations/providers/aws)
             - `bedrock`                 -> [`langchain-aws`](https://docs.langchain.com/oss/python/integrations/providers/aws)
             - `bedrock_converse`        -> [`langchain-aws`](https://docs.langchain.com/oss/python/integrations/providers/aws)
+            - `bedrock_mantle_openai`   -> [`langchain-aws[openai]`](https://docs.langchain.com/oss/python/integrations/providers/aws) — install with `pip install "langchain-aws[openai]"`
+            - `bedrock_mantle_anthropic` -> [`langchain-aws[anthropic]`](https://docs.langchain.com/oss/python/integrations/providers/aws) — install with `pip install "langchain-aws[anthropic]"`
             - `cohere`                  -> [`langchain-cohere`](https://docs.langchain.com/oss/python/integrations/providers/cohere)
             - `fireworks`               -> [`langchain-fireworks`](https://docs.langchain.com/oss/python/integrations/providers/fireworks)
             - `together`                -> [`langchain-together`](https://docs.langchain.com/oss/python/integrations/providers/together)
@@ -307,6 +330,8 @@ def init_chat_model(
             - `upstage`                 -> [`langchain-upstage`](https://docs.langchain.com/oss/python/integrations/providers/upstage)
             - `baseten`                 -> [`langchain-baseten`](https://docs.langchain.com/oss/python/integrations/providers/baseten)
             - `litellm`                 -> [`langchain-litellm`](https://docs.langchain.com/oss/python/integrations/providers/litellm)
+            - `meta`                    -> [`langchain-meta`](https://pypi.org/project/langchain-meta)
+            - `langsmith`               -> [`langchain-openai`](https://docs.langchain.com/langsmith/llm-gateway)
 
         configurable_fields: Which model parameters are configurable at runtime:
 
@@ -556,15 +581,6 @@ def _attempt_infer_model_provider(model_name: str) -> str | None:
 
     # Google models — prefix is ambiguous (Vertex AI vs the GenAI/AI Studio API).
     if model_lower.startswith("gemini"):
-        warnings.warn(
-            f"Inferred `model_provider='google_vertexai'` from {model_name!r}. "
-            "This default will change to 'google_genai' in the next major release."
-            "To keep current behavior, pass `model_provider='google_vertexai'` "
-            f"(or use the prefix form, e.g. 'google_vertexai:{model_name}'); "
-            "for AI Studio / Gemini API, use 'google_genai' instead.",
-            DeprecationWarning,
-            stacklevel=5,
-        )
         return "google_vertexai"
 
     # AWS Bedrock models
@@ -606,7 +622,18 @@ def _parse_model(model: str, model_provider: str | None) -> tuple[str, str]:
         model = ":".join(model.split(":")[1:])
 
     # Attempt to infer provider if not specified
-    model_provider = model_provider or _attempt_infer_model_provider(model)
+    if not model_provider:
+        model_provider = _attempt_infer_model_provider(model)
+        if model_provider == "google_vertexai":
+            warnings.warn(
+                f"Inferred `model_provider='google_vertexai'` from {model!r}. "
+                "This default will change to 'google_genai' in the next major release."
+                "To keep current behavior, pass `model_provider='google_vertexai'` "
+                f"(or use the prefix form, e.g. 'google_vertexai:{model}'); "
+                "for AI Studio / Gemini API, use 'google_genai' instead.",
+                DeprecationWarning,
+                stacklevel=4,
+            )
 
     if not model_provider:
         # Enhanced error message with suggestions
@@ -1017,17 +1044,37 @@ class _ConfigurableModel(Runnable[LanguageModelInput, Any]):
             yield x
 
     # Explicitly added to satisfy downstream linters.
+    # `bind_tools` is implemented by concrete models because tool binding is
+    # provider-specific. A configurable model may not have a concrete model instance
+    # yet, since invocation config can choose it later. Save the `bind_tools` tools
+    # and kwargs now. When `_model` later builds the selected provider model, it calls
+    # `selected_model.bind_tools(tools, **kwargs)` and returns that runnable.
+    # Cast so callers still get the public return type.
     def bind_tools(
         self,
         tools: Sequence[dict[str, Any] | type[BaseModel] | Callable[..., Any] | BaseTool],
         **kwargs: Any,
     ) -> Runnable[LanguageModelInput, AIMessage]:
-        return self.__getattr__("bind_tools")(tools, **kwargs)
+        return cast(
+            "Runnable[LanguageModelInput, AIMessage]",
+            self.__getattr__("bind_tools")(tools, **kwargs),
+        )
 
     # Explicitly added to satisfy downstream linters.
+    # `with_structured_output` is implemented by concrete models because structured
+    # output support is provider-specific. A configurable model may not have a
+    # concrete model instance yet, since invocation config can choose it later. Save
+    # the structured-output schema and kwargs now. When `_model` later builds the
+    # selected provider model, it calls
+    # `selected_model.with_structured_output(schema, **kwargs)` and returns that
+    # runnable.
+    # Cast so callers still get the public return type.
     def with_structured_output(
         self,
         schema: dict[str, Any] | type[BaseModel],
         **kwargs: Any,
     ) -> Runnable[LanguageModelInput, dict[str, Any] | BaseModel]:
-        return self.__getattr__("with_structured_output")(schema, **kwargs)
+        return cast(
+            "Runnable[LanguageModelInput, dict[str, Any] | BaseModel]",
+            self.__getattr__("with_structured_output")(schema, **kwargs),
+        )

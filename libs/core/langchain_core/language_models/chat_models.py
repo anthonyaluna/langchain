@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import builtins  # noqa: TC003  # runtime-evaluated; subclass `dict()` shadows the builtin
 import contextlib
 import inspect
 import json
@@ -10,13 +11,17 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from functools import cached_property
 from operator import itemgetter
-from typing import TYPE_CHECKING, Any, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Literal, Self, cast, overload
 
 from langchain_protocol.protocol import MessageFinishData
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from typing_extensions import Self, override
+from typing_extensions import override
 
-from langchain_core._api import beta
+from langchain_core._api import (
+    deprecated,
+    suppress_langchain_deprecation_warning,
+    warn_deprecated,
+)
 from langchain_core.caches import BaseCache
 from langchain_core.callbacks import (
     AsyncCallbackManager,
@@ -25,6 +30,7 @@ from langchain_core.callbacks import (
     CallbackManagerForLLMRun,
     Callbacks,
 )
+from langchain_core.exceptions import IncompleteStreamError
 from langchain_core.globals import get_llm_cache
 from langchain_core.language_models._compat_bridge import (
     achunks_to_events,
@@ -32,6 +38,7 @@ from langchain_core.language_models._compat_bridge import (
     chunks_to_events,
     message_to_events,
 )
+from langchain_core.language_models._finish_reason import _has_finish_signal
 from langchain_core.language_models._utils import (
     _filter_invocation_params_for_tracing,
     _normalize_messages,
@@ -66,6 +73,7 @@ from langchain_core.messages.block_translators.openai import (
 )
 from langchain_core.output_parsers.openai_tools import (
     JsonOutputKeyToolsParser,
+    JsonOutputToolsParser,
     PydanticToolsParser,
 )
 from langchain_core.outputs import (
@@ -85,30 +93,59 @@ from langchain_core.tracers._streaming import (
     _StreamingCallbackHandler,
     _V2StreamingCallbackHandler,
 )
+from langchain_core.utils._gateway import (
+    GATEWAY_METADATA_RESPONSE_KEY,
+    _parse_gateway_metadata,
+)
+from langchain_core.utils._signature import _signature_parameters
 from langchain_core.utils.function_calling import (
     convert_to_json_schema,
     convert_to_openai_tool,
 )
-from langchain_core.utils.pydantic import TypeBaseModel, is_basemodel_subclass
-from langchain_core.utils.utils import LC_ID_PREFIX, from_env
+from langchain_core.utils.pydantic import is_basemodel_subclass
+from langchain_core.utils.utils import (
+    LC_AUTO_PREFIX,
+    LC_ID_PREFIX,
+    _is_auto_id,
+    from_env,
+)
 
 if TYPE_CHECKING:
-    import builtins
     import uuid
     from collections.abc import Awaitable
 
     from langchain_protocol.protocol import MessagesData
 
-    from langchain_core.output_parsers.base import OutputParserLike
     from langchain_core.runnables import Runnable, RunnableConfig
     from langchain_core.runnables.schema import StreamEvent
     from langchain_core.tools import BaseTool
 
 
+def _provider_message_id(message_id: str | None) -> str | None:
+    """Return `message_id` if the provider assigned it, else `None`.
+
+    The OpenAI Responses API sends its id on the first chunk only; streams reuse
+    it so every chunk matches the merged message's id.
+    """
+    if message_id and not message_id.startswith((LC_ID_PREFIX, LC_AUTO_PREFIX)):
+        return message_id
+    return None
+
+
+def _needs_reply_id(message_id: str | None) -> bool:
+    """Return whether core should set a reply's id.
+
+    Auto-generated ids (`lc_` but not `lc_run-`) count as missing so a reply
+    gets the provider id or `lc_run--<run id>`, its link to the trace.
+    """
+    return message_id is None or _is_auto_id(message_id)
+
+
 def _generate_response_from_error(error: BaseException) -> list[ChatGeneration]:
     if hasattr(error, "response"):
         response = error.response
-        metadata: dict = {}
+        metadata: dict[str, Any] = {}
+        generation_info: dict[str, Any] = {}
         if hasattr(response, "json"):
             try:
                 metadata["body"] = response.json()
@@ -119,7 +156,11 @@ def _generate_response_from_error(error: BaseException) -> list[ChatGeneration]:
                     metadata["body"] = None
         if hasattr(response, "headers"):
             try:
-                metadata["headers"] = dict(response.headers)
+                headers = response.headers
+                metadata["headers"] = dict(headers)
+                gateway_metadata = _parse_gateway_metadata(headers)
+                if gateway_metadata is not None:
+                    generation_info[GATEWAY_METADATA_RESPONSE_KEY] = gateway_metadata
             except Exception:
                 metadata["headers"] = None
         if hasattr(response, "status_code"):
@@ -127,12 +168,88 @@ def _generate_response_from_error(error: BaseException) -> list[ChatGeneration]:
         if hasattr(error, "request_id"):
             metadata["request_id"] = error.request_id
         generations = [
-            ChatGeneration(message=AIMessage(content="", response_metadata=metadata))
+            ChatGeneration(
+                message=AIMessage(content="", response_metadata=metadata),
+                generation_info=generation_info or None,
+            )
         ]
     else:
         generations = []
 
     return generations
+
+
+def _v3_generation(
+    message: AIMessage, stream: ChatModelStream | AsyncChatModelStream
+) -> ChatGeneration:
+    """Build the final generation for a v3 stream.
+
+    Attaches tracing-only metadata (e.g. gateway metadata) collected while
+    bridging chunks, which is kept off the public message.
+    """
+    return ChatGeneration(
+        message=message,
+        generation_info=stream._generation_info or None,  # noqa: SLF001
+    )
+
+
+def _v3_error_response(
+    error: BaseException, stream: ChatModelStream | AsyncChatModelStream
+) -> LLMResult:
+    """Build the `on_llm_error` response for a v3 stream.
+
+    Mirrors v1 `stream()` so gateway metadata reaches the trace on failure:
+    parsed from the error's HTTP response, or collected from chunks received
+    before the failure.
+    """
+    generations = _generate_response_from_error(error)
+    generation_info = stream._generation_info  # noqa: SLF001
+    if generation_info:
+        if generations:
+            generations[0].generation_info = {
+                **generation_info,
+                **(generations[0].generation_info or {}),
+            }
+        else:
+            generations = [
+                ChatGeneration(
+                    message=AIMessage(content=""),
+                    generation_info=dict(generation_info),
+                )
+            ]
+    return LLMResult(generations=[generations] if generations else [])
+
+
+def _warn_stream_events_v3_deprecated(method: str, replacement: str) -> None:
+    """Warn that calling a chat model's v3 entry point is deprecated.
+
+    Only the public `stream_events` / `astream_events` v3 branches call this.
+    The invoke path a LangGraph v3 run drives (a `_V2StreamingCallbackHandler`
+    attached) must stay silent, because LangGraph warns about its own entry
+    points.
+    """
+    # Skip `langchain_core` frames so calls through `bind()`, `bind_tools()`,
+    # `with_config()` or `with_retry()` point at the caller's line, not
+    # `RunnableBinding`'s, and warn once per caller instead of once per process.
+    stacklevel = 2
+    frame = inspect.currentframe()
+    while frame is not None and frame.f_globals.get("__name__", "").startswith(
+        "langchain_core."
+    ):
+        frame = frame.f_back
+        stacklevel += 1
+    del frame
+    warn_deprecated(
+        since="1.10.0",
+        message=(
+            f'Calling `{method}(version="v3")` on a chat model is deprecated and '
+            f"will be removed in langchain-core 2.0.0. Use `{replacement}()` "
+            "instead. Migration guide: "
+            "https://docs.langchain.com/oss/python/migrate/event-streaming"
+        ),
+        removal="2.0.0",
+        stacklevel=stacklevel,
+    )
 
 
 def _format_for_tracing(messages: list[BaseMessage]) -> list[BaseMessage]:
@@ -248,7 +365,9 @@ async def agenerate_from_stream(
     return await run_in_executor(None, generate_from_stream, iter(chunks))
 
 
-def _format_ls_structured_output(ls_structured_output_format: dict | None) -> dict:
+def _format_ls_structured_output(
+    ls_structured_output_format: dict[str, Any] | None,
+) -> dict[str, Any]:
     if ls_structured_output_format:
         try:
             ls_structured_output_format_dict = {
@@ -336,6 +455,29 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
     The main reason for this flag is that code might be written using `stream` and
     a user may want to swap out a given model for another model whose implementation
     does not properly support streaming.
+    """
+
+    require_finish_signal: bool | None = None
+    """Whether to raise when a streamed response ends without a finish signal.
+
+    A provider can close a stream early without sending an error. Without this
+    check, the chunks received so far are returned as a complete message.
+
+    - If `True`, raise `IncompleteStreamError` when a stream ends without any
+        chunk carrying `finish_reason`, `normalized_finish_reason` or
+        `finish_state` in its response metadata.
+    - If `False`, never raise.
+    - If `None` (Default), use the integration's default. Integrations whose
+        APIs always end a stream with a finish signal enable the check;
+        others leave it off.
+
+    Only set it to `True` for models that always send a finish reason. When set
+    to `True`, if a model doesn't send one, every stream raises.
+
+    Set it to `False` for servers that do not send a finish reason, such as
+    some OpenAI-compatible endpoints.
+
+    !!! version-added "Added in `langchain-core` 1.9.3"
     """
 
     output_version: str | None = Field(
@@ -430,11 +572,11 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         return self
 
     @cached_property
-    def _serialized(self) -> dict[str, Any]:
+    def _serialized(self) -> builtins.dict[str, Any]:
         # self is always a Serializable object in this case, thus the result is
-        # guaranteed to be a dict since dumps uses the default callback, which uses
+        # guaranteed to be a dict since dumpd uses the default callback, which uses
         # obj.to_json which always returns TypedDict subclasses
-        return cast("dict[str, Any]", dumpd(self))
+        return cast("builtins.dict[str, Any]", dumpd(self))
 
     # --- Runnable methods ---
 
@@ -449,11 +591,13 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
             return model_input
         if isinstance(model_input, str):
             return StringPromptValue(text=model_input)
+        if isinstance(model_input, BaseMessage):
+            return ChatPromptValue(messages=[model_input])
         if isinstance(model_input, Sequence):
             return ChatPromptValue(messages=convert_to_messages(model_input))
-        msg = (
+        msg = (  # type: ignore[unreachable]
             f"Invalid input type {type(model_input)}. "
-            "Must be a PromptValue, str, or list of BaseMessages."
+            "Must be a PromptValue, str, BaseMessage, or list of BaseMessages."
         )
         raise ValueError(msg)
 
@@ -506,6 +650,40 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         )
         return cast(
             "AIMessage", cast("ChatGeneration", llm_result.generations[0][0]).message
+        )
+
+    def _requires_finish_signal(self) -> bool:
+        """Return whether a stream must end with a finish signal.
+
+        Integrations whose APIs always send a finish signal override this to
+        return `self.require_finish_signal is not False`.
+        """
+        return bool(self.require_finish_signal)
+
+    def _raise_if_stream_incomplete(self, chunks: list[ChatGenerationChunk]) -> None:
+        """Raise `IncompleteStreamError` if no chunk carried a finish signal."""
+        if not chunks or not self._requires_finish_signal():
+            return
+        if any(_has_finish_signal(c.message.response_metadata) for c in chunks):
+            return
+        partial = merge_chat_generation_chunks(chunks)
+        raise self._incomplete_stream_error(partial.message if partial else None)
+
+    def _raise_if_finish_event_incomplete(self, event: MessageFinishData) -> None:
+        """Raise `IncompleteStreamError` if a `message-finish` event has no reason."""
+        if self._requires_finish_signal() and not _has_finish_signal(
+            cast("dict[str, Any]", event)
+        ):
+            raise self._incomplete_stream_error()
+
+    def _incomplete_stream_error(
+        self, raw_message: BaseMessage | None = None
+    ) -> IncompleteStreamError:
+        return IncompleteStreamError(
+            f"{type(self).__name__} stream ended without a finish signal, so "
+            "the response may be incomplete. If this model doesn't send a "
+            "finish reason, set `require_finish_signal=False`.",
+            raw_message=raw_message,
         )
 
     def _streaming_disabled(self, **kwargs: Any) -> bool:
@@ -672,8 +850,11 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
             event_iter = chunks_to_events(
                 self._stream(messages, stop=stop, run_manager=run_manager, **kwargs),
                 message_id=stream.message_id,
+                generation_info=stream._generation_info,  # noqa: SLF001
             )
         for event in event_iter:
+            if event["event"] == "message-finish":
+                self._raise_if_finish_event_incomplete(event)
             stream.dispatch(event)
             run_manager.on_stream_event(event)
             yield event
@@ -703,8 +884,11 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
             event_iter = achunks_to_events(
                 self._astream(messages, stop=stop, run_manager=run_manager, **kwargs),
                 message_id=stream.message_id,
+                generation_info=stream._generation_info,  # noqa: SLF001
             )
         async for event in event_iter:
+            if event["event"] == "message-finish":
+                self._raise_if_finish_event_incomplete(event)
             stream.dispatch(event)
             await run_manager.on_stream_event(event)
             yield event
@@ -735,7 +919,11 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
             )
 
             params = self._get_invocation_params(stop=stop, **kwargs)
-            options = {"stop": stop, **kwargs, **ls_structured_output_format_dict}
+            options = {
+                "stop": stop,
+                **{key: params[key] for key in kwargs if key in params},
+                **ls_structured_output_format_dict,
+            }
             inheritable_metadata = {
                 **(config.get("metadata") or {}),
                 **self._get_ls_params_with_defaults(stop=stop, **kwargs),
@@ -770,12 +958,14 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
             try:
                 input_messages = _normalize_messages(messages)
                 run_id = "-".join((LC_ID_PREFIX, str(run_manager.run_id)))
+                provider_id: str | None = None
                 yielded = False
                 index = -1
                 index_type = ""
                 for chunk in self._stream(input_messages, stop=stop, **kwargs):
-                    if chunk.message.id is None:
-                        chunk.message.id = run_id
+                    provider_id = provider_id or _provider_message_id(chunk.message.id)
+                    if _needs_reply_id(chunk.message.id):
+                        chunk.message.id = provider_id or run_id
                     chunk.message.response_metadata = _gen_info_and_msg_metadata(chunk)
                     if self.output_version == "v1":
                         # Overwrite .content with .content_blocks
@@ -790,12 +980,12 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                                 index += 1
                             if "index" not in block:
                                 block["index"] = index
-                    run_manager.on_llm_new_token(
-                        cast("str", chunk.message.content), chunk=chunk
-                    )
+                    run_manager.on_llm_new_token(chunk.message.content, chunk=chunk)
                     chunks.append(chunk)
                     yield cast("AIMessageChunk", chunk.message)
                     yielded = True
+
+                self._raise_if_stream_incomplete(chunks)
 
                 # Yield a final empty chunk with chunk_position="last" if not yet
                 # yielded
@@ -804,11 +994,13 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                     and isinstance(chunk.message, AIMessageChunk)
                     and not chunk.message.chunk_position
                 ):
-                    empty_content: str | list = (
+                    empty_content: str | list[str | dict[str, Any]] = (
                         "" if isinstance(chunk.message.content, str) else []
                     )
                     msg_chunk = AIMessageChunk(
-                        content=empty_content, chunk_position="last", id=run_id
+                        content=empty_content,
+                        chunk_position="last",
+                        id=provider_id or run_id,
                     )
                     run_manager.on_llm_new_token(
                         "", chunk=ChatGenerationChunk(message=msg_chunk)
@@ -866,7 +1058,11 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         )
 
         params = self._get_invocation_params(stop=stop, **kwargs)
-        options = {"stop": stop, **kwargs, **ls_structured_output_format_dict}
+        options = {
+            "stop": stop,
+            **{key: params[key] for key in kwargs if key in params},
+            **ls_structured_output_format_dict,
+        }
         inheritable_metadata = {
             **(config.get("metadata") or {}),
             **self._get_ls_params_with_defaults(stop=stop, **kwargs),
@@ -901,6 +1097,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         try:
             input_messages = _normalize_messages(messages)
             run_id = "-".join((LC_ID_PREFIX, str(run_manager.run_id)))
+            provider_id: str | None = None
             yielded = False
             index = -1
             index_type = ""
@@ -909,8 +1106,9 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 stop=stop,
                 **kwargs,
             ):
-                if chunk.message.id is None:
-                    chunk.message.id = run_id
+                provider_id = provider_id or _provider_message_id(chunk.message.id)
+                if _needs_reply_id(chunk.message.id):
+                    chunk.message.id = provider_id or run_id
                 chunk.message.response_metadata = _gen_info_and_msg_metadata(chunk)
                 if self.output_version == "v1":
                     # Overwrite .content with .content_blocks
@@ -925,12 +1123,12 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                             index += 1
                         if "index" not in block:
                             block["index"] = index
-                await run_manager.on_llm_new_token(
-                    cast("str", chunk.message.content), chunk=chunk
-                )
+                await run_manager.on_llm_new_token(chunk.message.content, chunk=chunk)
                 chunks.append(chunk)
                 yield cast("AIMessageChunk", chunk.message)
                 yielded = True
+
+            self._raise_if_stream_incomplete(chunks)
 
             # Yield a final empty chunk with chunk_position="last" if not yet yielded
             if (
@@ -938,11 +1136,13 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 and isinstance(chunk.message, AIMessageChunk)
                 and not chunk.message.chunk_position
             ):
-                empty_content: str | list = (
+                empty_content: str | list[str | dict[str, Any]] = (
                     "" if isinstance(chunk.message.content, str) else []
                 )
                 msg_chunk = AIMessageChunk(
-                    content=empty_content, chunk_position="last", id=run_id
+                    content=empty_content,
+                    chunk_position="last",
+                    id=provider_id or run_id,
                 )
                 await run_manager.on_llm_new_token(
                     "", chunk=ChatGenerationChunk(message=msg_chunk)
@@ -973,7 +1173,6 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
 
     # --- stream_events v3 ---
 
-    @beta()
     def _chat_model_stream_v3(
         self,
         input: LanguageModelInput,
@@ -1003,7 +1202,11 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         )
 
         params = self._get_invocation_params(stop=stop, **kwargs)
-        options = {"stop": stop, **kwargs, **ls_structured_output_format_dict}
+        options = {
+            "stop": stop,
+            **{key: params[key] for key in kwargs if key in params},
+            **ls_structured_output_format_dict,
+        }
         inheritable_metadata = {
             **(config.get("metadata") or {}),
             **self._get_ls_params_with_defaults(stop=stop, **kwargs),
@@ -1065,26 +1268,31 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 next(event_iter_ref)
             except StopIteration:
                 if not stream.done:
-                    if stream.has_events:
+                    if stream.has_events and not self._requires_finish_signal():
                         # Native event producers may omit the terminal
                         # `message-finish`. Close the lifecycle here so
                         # `on_llm_end` still observes the assembled
                         # message. A truly empty stream remains an error
                         # for parity with `stream()`.
+                        # A model that requires a finish signal fails instead.
                         stream.dispatch(MessageFinishData(event="message-finish"))
                     else:
-                        err = ValueError("No generation chunks were returned")
+                        err = (
+                            self._incomplete_stream_error()
+                            if stream.has_events
+                            else ValueError("No generation chunks were returned")
+                        )
                         stream.fail(err)
                         run_manager.on_llm_error(
                             err,
-                            response=LLMResult(generations=[]),
+                            response=_v3_error_response(err, stream),
                         )
                         return False
                 if stream.done and stream.output_message is not None:
                     run_manager.on_llm_end(
                         LLMResult(
                             generations=[
-                                [ChatGeneration(message=stream.output_message)],
+                                [_v3_generation(stream.output_message, stream)],
                             ],
                         ),
                     )
@@ -1093,14 +1301,14 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 stream.fail(exc)
                 run_manager.on_llm_error(
                     exc,
-                    response=LLMResult(generations=[]),
+                    response=_v3_error_response(exc, stream),
                 )
                 return False
             if stream.done and stream.output_message is not None:
                 run_manager.on_llm_end(
                     LLMResult(
                         generations=[
-                            [ChatGeneration(message=stream.output_message)],
+                            [_v3_generation(stream.output_message, stream)],
                         ],
                     ),
                 )
@@ -1110,7 +1318,6 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         stream.bind_pump(pump_one)
         return stream
 
-    @beta()
     async def _achat_model_stream_v3(
         self,
         input: LanguageModelInput,
@@ -1137,7 +1344,11 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         )
 
         params = self._get_invocation_params(stop=stop, **kwargs)
-        options = {"stop": stop, **kwargs, **ls_structured_output_format_dict}
+        options = {
+            "stop": stop,
+            **{key: params[key] for key in kwargs if key in params},
+            **ls_structured_output_format_dict,
+        }
         inheritable_metadata = {
             **(config.get("metadata") or {}),
             **self._get_ls_params_with_defaults(stop=stop, **kwargs),
@@ -1175,26 +1386,31 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 ):
                     pass
                 if not stream.done:
-                    if stream.has_events:
+                    if stream.has_events and not self._requires_finish_signal():
                         # Native event producers may omit the terminal
                         # `message-finish`. Close the lifecycle here so
                         # `on_llm_end` sees the finalized message. A
                         # truly empty stream remains an error for parity
                         # with `astream()`.
+                        # A model that requires a finish signal fails instead.
                         stream.dispatch(MessageFinishData(event="message-finish"))
                     else:
-                        err = ValueError("No generation chunks were returned")
+                        err = (
+                            self._incomplete_stream_error()
+                            if stream.has_events
+                            else ValueError("No generation chunks were returned")
+                        )
                         stream.fail(err)
                         await run_manager.on_llm_error(
                             err,
-                            response=LLMResult(generations=[]),
+                            response=_v3_error_response(err, stream),
                         )
                         return
                 if stream.done and stream.output_message is not None:
                     await run_manager.on_llm_end(
                         LLMResult(
                             generations=[
-                                [ChatGeneration(message=stream.output_message)],
+                                [_v3_generation(stream.output_message, stream)],
                             ],
                         ),
                     )
@@ -1208,14 +1424,14 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 with contextlib.suppress(Exception):
                     await run_manager.on_llm_error(
                         exc,
-                        response=LLMResult(generations=[]),
+                        response=_v3_error_response(exc, stream),
                     )
                 raise
             except BaseException as exc:
                 stream.fail(exc)
                 await run_manager.on_llm_error(
                     exc,
-                    response=LLMResult(generations=[]),
+                    response=_v3_error_response(exc, stream),
                 )
 
         async def ensure_started() -> None:
@@ -1225,7 +1441,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
 
             async with start_lock:
                 if stream._producer_task is not None:  # noqa: SLF001
-                    return
+                    return  # type: ignore[unreachable]
 
                 (run_manager,) = await callback_manager.on_chat_model_start(
                     self._serialized,
@@ -1250,7 +1466,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
             # is being cancelled.
             await run_manager.on_llm_error(
                 exc,
-                response=LLMResult(generations=[]),
+                response=_v3_error_response(exc, stream),
             )
 
         stream.set_start(ensure_started)
@@ -1294,18 +1510,20 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         `ChatModelStream` exposing typed projections (`.text`,
         `.reasoning`, `.tool_calls`, `.output`).
 
-        !!! warning "Beta"
+        !!! warning "Deprecated v3 streaming API"
 
-            `version="v3"` is in beta. The protocol shape, return type,
-            and surface area may change in future releases. Calling it
-            emits a `LangChainBetaWarning` at runtime.
+            `version="v3"` is deprecated since `langchain-core` 1.10.0 and will be
+            removed in 2.0.0. A v3 call emits a `LangChainDeprecationWarning`. Use
+            `stream()` / `astream()` or `astream_events(version="v2")` instead. The
+            v2 API remains supported. See the
+            [migration guide](https://docs.langchain.com/oss/python/migrate/event-streaming).
 
         !!! note "v3 always produces v1-shaped content"
 
             `ChatModelStream.output.content` is always a list of v1
             content blocks (text / reasoning / tool_call / image / …),
             regardless of the model's `output_version` attribute. The
-            setting only affects the legacy `stream()` / `astream()` /
+            setting only affects the `stream()` / `astream()` /
             `invoke()` paths. If you're mixing
             `stream_events(version="v3")` with those paths in the same
             pipeline and need a consistent output shape across them,
@@ -1326,6 +1544,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
             projections. Otherwise an `Iterator[StreamEvent]`.
         """
         if version == "v3":
+            _warn_stream_events_v3_deprecated("stream_events", "stream")
             return self._chat_model_stream_v3(input, config, stop=stop, **kwargs)
         return super().stream_events(
             input, config, version=version, stop=stop, **kwargs
@@ -1363,6 +1582,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
     ) -> AsyncIterator[StreamEvent] | Awaitable[AsyncChatModelStream]:
         """Async variant of `stream_events`. See `stream_events` for full docs."""
         if version == "v3":
+            _warn_stream_events_v3_deprecated("astream_events", "astream")
             return self._achat_model_stream_v3(input, config, stop=stop, **kwargs)
         # v1/v2: forward to Runnable.astream_events (async generator).
         return super().astream_events(
@@ -1371,10 +1591,14 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
 
     # --- Custom methods ---
 
-    def _combine_llm_outputs(self, _llm_outputs: list[dict | None], /) -> dict:
+    def _combine_llm_outputs(
+        self, _llm_outputs: list[builtins.dict[str, Any] | None], /
+    ) -> builtins.dict[str, Any]:
         return {}
 
-    def _convert_cached_generations(self, cache_val: list) -> list[ChatGeneration]:
+    def _convert_cached_generations(
+        self, cache_val: list[Generation]
+    ) -> list[ChatGeneration]:
         """Convert cached Generation objects to ChatGeneration objects.
 
         Handle case where cache contains Generation objects instead of
@@ -1464,8 +1688,8 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         self,
         stop: list[str] | None = None,
         **kwargs: Any,
-    ) -> dict:
-        params = self.dict()
+    ) -> builtins.dict[str, Any]:
+        params = self._dict_for_compat()
         params["stop"] = stop
         return {**params, **kwargs}
 
@@ -1566,7 +1790,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         callbacks: Callbacks = None,
         *,
         tags: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
+        metadata: builtins.dict[str, Any] | None = None,
         run_name: str | None = None,
         run_id: uuid.UUID | None = None,
         **kwargs: Any,
@@ -1692,7 +1916,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         callbacks: Callbacks = None,
         *,
         tags: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
+        metadata: builtins.dict[str, Any] | None = None,
         run_name: str | None = None,
         run_id: uuid.UUID | None = None,
         **kwargs: Any,
@@ -1775,18 +1999,26 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         input_messages = [
             _normalize_messages(message_list) for message_list in messages
         ]
-        results = await asyncio.gather(
-            *[
+        tasks = [
+            asyncio.create_task(
                 self._agenerate_with_cache(
                     m,
                     stop=stop,
                     run_manager=run_managers[i] if run_managers else None,
                     **kwargs,
                 )
-                for i, m in enumerate(input_messages)
-            ],
-            return_exceptions=True,
-        )
+            )
+            for i, m in enumerate(input_messages)
+        ]
+        try:
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        except asyncio.CancelledError as exc:
+            # An outside cancellation (`asyncio.timeout`, `task.cancel()`) raises
+            # out of `gather` itself, so the result loop below never runs. End
+            # every run here so tracing doesn't leave them pending forever.
+            if run_managers:
+                await self._aend_cancelled_runs(run_managers, tasks, exc)
+            raise
         exceptions = []
         for i, res in enumerate(results):
             if isinstance(res, BaseException):
@@ -1835,6 +2067,65 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
             ]
         return output
 
+    @staticmethod
+    async def _aend_cancelled_runs(
+        run_managers: list[AsyncCallbackManagerForLLMRun],
+        tasks: list[asyncio.Task[ChatResult]],
+        error: asyncio.CancelledError,
+    ) -> None:
+        """End each run of a cancelled `agenerate` call.
+
+        Runs whose generation already finished end with their own outcome. All
+        others end with the cancellation, message included, so tracers can
+        classify it (e.g. a cancel carrying an `ExpectedCancellation` is traced
+        as cancelled).
+
+        Depending on the order the tasks finish in, `asyncio.gather` can raise a
+        `CancelledError` without the caller's message. The cancelled tasks
+        still hold it, so their own cancellation is used when `error` has none.
+
+        `on_llm_end` and `on_llm_error` are `@shielded`, so the callbacks run to
+        completion even if the caller is cancelled again while awaiting them.
+
+        Args:
+            run_managers: The run managers, one per prompt.
+            tasks: The generation tasks, in the same order as `run_managers`.
+            error: The cancellation raised out of `agenerate`.
+        """
+        callbacks = []
+        for run_manager, task in zip(run_managers, tasks, strict=False):
+            run_error: BaseException = error
+            if task.cancelled() and not error.args:
+                try:
+                    task.result()
+                except asyncio.CancelledError as task_cancel:
+                    if task_cancel.args:
+                        run_error = task_cancel
+            if task.done() and not task.cancelled():
+                task_error = task.exception()
+                if task_error is None:
+                    result = task.result()
+                    callbacks.append(
+                        run_manager.on_llm_end(
+                            LLMResult(
+                                generations=[result.generations],
+                                llm_output=result.llm_output,
+                            )
+                        )
+                    )
+                    continue
+                run_error = task_error
+            callbacks.append(
+                run_manager.on_llm_error(
+                    run_error,
+                    response=LLMResult(
+                        generations=[_generate_response_from_error(run_error)]
+                    ),
+                )
+            )
+        with contextlib.suppress(Exception):
+            await asyncio.gather(*callbacks)
+
     @override
     def generate_prompt(
         self,
@@ -1870,9 +2161,9 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         # We should check the cache unless it's explicitly set to False
         # A None cache means we should use the default global cache
         # if it's configured.
-        check_cache = self.cache or self.cache is None
+        check_cache = self.cache is not False
         if check_cache:
-            if llm_cache:
+            if llm_cache is not None:
                 llm_string = self._get_llm_string(stop=stop, **kwargs)
                 normalized_messages = [
                     (
@@ -1928,11 +2219,17 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 **kwargs,
             ):
                 pass
+            if (
+                not stream_accum.done
+                and stream_accum.has_events
+                and self._requires_finish_signal()
+            ):
+                raise self._incomplete_stream_error()
             if stream_accum.output_message is None:
                 msg = "v2 stream finished without producing a message"
                 raise RuntimeError(msg)
             result = ChatResult(
-                generations=[ChatGeneration(message=stream_accum.output_message)]
+                generations=[_v3_generation(stream_accum.output_message, stream_accum)]
             )
         # If stream is not explicitly set, check if implicitly requested by
         # astream_events() or astream_log(). Bail out if _stream not implemented
@@ -1945,6 +2242,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
             run_id: str | None = (
                 f"{LC_ID_PREFIX}-{run_manager.run_id}" if run_manager else None
             )
+            provider_id: str | None = None
             yielded = False
             index = -1
             index_type = ""
@@ -1963,14 +2261,15 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                             index += 1
                         if "index" not in block:
                             block["index"] = index
+                provider_id = provider_id or _provider_message_id(chunk.message.id)
                 if run_manager:
-                    if chunk.message.id is None:
-                        chunk.message.id = run_id
-                    run_manager.on_llm_new_token(
-                        cast("str", chunk.message.content), chunk=chunk
-                    )
+                    if _needs_reply_id(chunk.message.id):
+                        chunk.message.id = provider_id or run_id
+                    run_manager.on_llm_new_token(chunk.message.content, chunk=chunk)
                 chunks.append(chunk)
                 yielded = True
+
+            self._raise_if_stream_incomplete(chunks)
 
             # Yield a final empty chunk with chunk_position="last" if not yet yielded
             if (
@@ -1978,19 +2277,21 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 and isinstance(chunk.message, AIMessageChunk)
                 and not chunk.message.chunk_position
             ):
-                empty_content: str | list = (
+                empty_content: str | list[str | dict[str, Any]] = (
                     "" if isinstance(chunk.message.content, str) else []
                 )
                 chunk = ChatGenerationChunk(
                     message=AIMessageChunk(
-                        content=empty_content, chunk_position="last", id=run_id
+                        content=empty_content,
+                        chunk_position="last",
+                        id=provider_id or run_id,
                     )
                 )
                 if run_manager:
                     run_manager.on_llm_new_token("", chunk=chunk)
                 chunks.append(chunk)
             result = generate_from_stream(iter(chunks))
-        elif inspect.signature(self._generate).parameters.get("run_manager"):
+        elif _signature_parameters(self._generate).get("run_manager"):
             result = self._generate(
                 messages, stop=stop, run_manager=run_manager, **kwargs
             )
@@ -2006,7 +2307,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
 
         # Add response metadata to each generation
         for idx, generation in enumerate(result.generations):
-            if run_manager and generation.message.id is None:
+            if run_manager and _needs_reply_id(generation.message.id):
                 generation.message.id = f"{LC_ID_PREFIX}-{run_manager.run_id}-{idx}"
             generation.message.response_metadata = _gen_info_and_msg_metadata(
                 generation
@@ -2016,7 +2317,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 **result.llm_output,
                 **result.generations[0].message.response_metadata,
             }
-        if check_cache and llm_cache:
+        if check_cache and llm_cache is not None:
             llm_cache.update(prompt, llm_string, result.generations)
         return result
 
@@ -2031,9 +2332,9 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
         # We should check the cache unless it's explicitly set to False
         # A None cache means we should use the default global cache
         # if it's configured.
-        check_cache = self.cache or self.cache is None
+        check_cache = self.cache is not False
         if check_cache:
-            if llm_cache:
+            if llm_cache is not None:
                 llm_string = self._get_llm_string(stop=stop, **kwargs)
                 normalized_messages = [
                     (
@@ -2085,11 +2386,17 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 **kwargs,
             ):
                 pass
+            if (
+                not stream_accum.done
+                and stream_accum.has_events
+                and self._requires_finish_signal()
+            ):
+                raise self._incomplete_stream_error()
             if stream_accum.output_message is None:
                 msg = "v2 stream finished without producing a message"
                 raise RuntimeError(msg)
             result = ChatResult(
-                generations=[ChatGeneration(message=stream_accum.output_message)]
+                generations=[_v3_generation(stream_accum.output_message, stream_accum)]
             )
         # If stream is not explicitly set, check if implicitly requested by
         # astream_events() or astream_log(). Bail out if _astream not implemented
@@ -2102,6 +2409,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
             run_id: str | None = (
                 f"{LC_ID_PREFIX}-{run_manager.run_id}" if run_manager else None
             )
+            provider_id: str | None = None
             yielded = False
             index = -1
             index_type = ""
@@ -2120,14 +2428,17 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                             index += 1
                         if "index" not in block:
                             block["index"] = index
+                provider_id = provider_id or _provider_message_id(chunk.message.id)
                 if run_manager:
-                    if chunk.message.id is None:
-                        chunk.message.id = run_id
+                    if _needs_reply_id(chunk.message.id):
+                        chunk.message.id = provider_id or run_id
                     await run_manager.on_llm_new_token(
-                        cast("str", chunk.message.content), chunk=chunk
+                        chunk.message.content, chunk=chunk
                     )
                 chunks.append(chunk)
                 yielded = True
+
+            self._raise_if_stream_incomplete(chunks)
 
             # Yield a final empty chunk with chunk_position="last" if not yet yielded
             if (
@@ -2135,19 +2446,21 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 and isinstance(chunk.message, AIMessageChunk)
                 and not chunk.message.chunk_position
             ):
-                empty_content: str | list = (
+                empty_content: str | list[str | dict[str, Any]] = (
                     "" if isinstance(chunk.message.content, str) else []
                 )
                 chunk = ChatGenerationChunk(
                     message=AIMessageChunk(
-                        content=empty_content, chunk_position="last", id=run_id
+                        content=empty_content,
+                        chunk_position="last",
+                        id=provider_id or run_id,
                     )
                 )
                 if run_manager:
                     await run_manager.on_llm_new_token("", chunk=chunk)
                 chunks.append(chunk)
             result = generate_from_stream(iter(chunks))
-        elif inspect.signature(self._agenerate).parameters.get("run_manager"):
+        elif _signature_parameters(self._agenerate).get("run_manager"):
             result = await self._agenerate(
                 messages, stop=stop, run_manager=run_manager, **kwargs
             )
@@ -2163,7 +2476,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
 
         # Add response metadata to each generation
         for idx, generation in enumerate(result.generations):
-            if run_manager and generation.message.id is None:
+            if run_manager and _needs_reply_id(generation.message.id):
                 generation.message.id = f"{LC_ID_PREFIX}-{run_manager.run_id}-{idx}"
             generation.message.response_metadata = _gen_info_and_msg_metadata(
                 generation
@@ -2173,7 +2486,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 **result.llm_output,
                 **result.generations[0].message.response_metadata,
             }
-        if check_cache and llm_cache:
+        if check_cache and llm_cache is not None:
             await llm_cache.aupdate(prompt, llm_string, result.generations)
         return result
 
@@ -2303,12 +2616,25 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
     def _llm_type(self) -> str:
         """Return type of chat model."""
 
+    @deprecated("1.4.2", alternative="asdict", removal="2.0.0")
     @override
-    def dict(self, **kwargs: Any) -> dict:
-        """Return a dictionary of the LLM."""
+    def dict(self, **_kwargs: Any) -> builtins.dict[str, Any]:
+        """DEPRECATED - use `asdict()` instead.
+
+        Return a dictionary representation of the chat model.
+        """
+        return self.asdict()
+
+    def asdict(self) -> builtins.dict[str, Any]:
+        """Return a dictionary representation of the chat model."""
         starter_dict = dict(self._identifying_params)
         starter_dict["_type"] = self._llm_type
         return starter_dict
+
+    def _dict_for_compat(self) -> builtins.dict[str, Any]:
+        """Return the chat model dictionary while preserving deprecated overrides."""
+        with suppress_langchain_deprecation_warning():
+            return self.dict()
 
     @override
     def bind(self, **kwargs: Any) -> _ChatModelBinding:
@@ -2324,7 +2650,7 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
 
     def bind_tools(
         self,
-        tools: Sequence[builtins.dict[str, Any] | type | Callable | BaseTool],
+        tools: Sequence[builtins.dict[str, Any] | type | Callable[..., Any] | BaseTool],
         *,
         tool_choice: str | None = None,
         **kwargs: Any,
@@ -2380,6 +2706,9 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
 
                 The final output is always a `dict` with keys `'raw'`, `'parsed'`, and
                 `'parsing_error'`.
+
+                If the model refuses, `ModelRefusalError` is raised, or returned as
+                `'parsing_error'` when `include_raw` is `True`.
 
         Raises:
             ValueError: If there are any unsupported `kwargs`.
@@ -2504,10 +2833,9 @@ class BaseChatModel(BaseLanguageModel[AIMessage], ABC):
                 "schema": schema,
             },
         )
+        output_parser: JsonOutputToolsParser
         if isinstance(schema, type) and is_basemodel_subclass(schema):
-            output_parser: OutputParserLike = PydanticToolsParser(
-                tools=[cast("TypeBaseModel", schema)], first_tool_only=True
-            )
+            output_parser = PydanticToolsParser(tools=[schema], first_tool_only=True)
         else:
             key_name = convert_to_openai_tool(schema)["function"]["name"]
             output_parser = JsonOutputKeyToolsParser(
@@ -2664,9 +2992,18 @@ class SimpleChatModel(BaseChatModel):
 
 def _gen_info_and_msg_metadata(
     generation: ChatGeneration | ChatGenerationChunk,
-) -> dict:
+) -> dict[str, Any]:
+    """Extract metadata for the response metadata.
+
+    Removes GATEWAY_METADATA from the generation info.
+    """
+    generation_info = generation.generation_info or {}
     return {
-        **(generation.generation_info or {}),
+        **{
+            key: value
+            for key, value in generation_info.items()
+            if key != GATEWAY_METADATA_RESPONSE_KEY
+        },
         **generation.message.response_metadata,
     }
 

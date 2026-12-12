@@ -16,11 +16,12 @@ import asyncio
 import logging
 from collections.abc import AsyncGenerator
 from types import TracebackType
-from typing import Any, cast
+from typing import Any, Self, cast
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
+import openai
 import pytest
-from typing_extensions import Self
 
 from langchain_openai import ChatOpenAI
 from langchain_openai.chat_models._client_utils import (
@@ -28,7 +29,7 @@ from langchain_openai.chat_models._client_utils import (
     _astream_with_chunk_timeout,
 )
 
-MODEL = "gpt-5.4"
+OPENAI_TEST_MODEL = "gpt-5.5"
 
 
 class _FakeSource:
@@ -156,7 +157,7 @@ def test_invalid_stream_chunk_timeout_env_degrades_safely(
     """Garbage env var -> model init succeeds with the 120s default."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S", "not-a-float")
-    model = ChatOpenAI(model=MODEL)
+    model = ChatOpenAI(model=OPENAI_TEST_MODEL)
     assert model.stream_chunk_timeout == 120.0
 
 
@@ -166,7 +167,7 @@ def test_stream_chunk_timeout_env_kill_switch_zero(
     """Env-var kill-switch: `_S=0` should disable the wrapper on the model."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S", "0")
-    model = ChatOpenAI(model=MODEL)
+    model = ChatOpenAI(model=OPENAI_TEST_MODEL)
     assert model.stream_chunk_timeout == 0.0
 
 
@@ -175,18 +176,18 @@ def test_stream_chunk_timeout_kwarg_none_disables(
 ) -> None:
     """Constructor kwarg opt-out: `stream_chunk_timeout=None` persists."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    model = ChatOpenAI(model=MODEL, stream_chunk_timeout=None)
+    model = ChatOpenAI(model=OPENAI_TEST_MODEL, stream_chunk_timeout=None)
     assert model.stream_chunk_timeout is None
 
 
 def test_stream_chunk_timeout_error_has_structured_attrs() -> None:
     """Structured payload mirrors the log `extra=`; no message-regex needed."""
-    err = StreamChunkTimeoutError(0.5, model_name=MODEL, chunks_received=3)
+    err = StreamChunkTimeoutError(0.5, model_name=OPENAI_TEST_MODEL, chunks_received=3)
     assert err.timeout_s == 0.5
-    assert err.model_name == "gpt-5.4"
+    assert err.model_name == OPENAI_TEST_MODEL
     assert err.chunks_received == 3
     text = str(err)
-    assert "gpt-5.4" in text
+    assert OPENAI_TEST_MODEL in text
     assert "chunks_received=3" in text
 
 
@@ -224,7 +225,7 @@ def test_invalid_stream_chunk_timeout_env_emits_warning(
     caplog.set_level(
         logging.WARNING, logger="langchain_openai.chat_models._client_utils"
     )
-    ChatOpenAI(model=MODEL)
+    ChatOpenAI(model=OPENAI_TEST_MODEL)
     assert any(
         "LANGCHAIN_OPENAI_STREAM_CHUNK_TIMEOUT_S" in r.getMessage()
         for r in caplog.records
@@ -242,7 +243,7 @@ def test_negative_stream_chunk_timeout_env_rejected(
     caplog.set_level(
         logging.WARNING, logger="langchain_openai.chat_models._client_utils"
     )
-    model = ChatOpenAI(model=MODEL)
+    model = ChatOpenAI(model=OPENAI_TEST_MODEL)
     assert model.stream_chunk_timeout == 120.0
     assert any(
         "negative" in r.getMessage().lower()
@@ -263,7 +264,7 @@ def test_negative_stream_chunk_timeout_kwarg_rejected(
     """
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     caplog.set_level(logging.WARNING, logger="langchain_openai.chat_models.base")
-    model = ChatOpenAI(model=MODEL, stream_chunk_timeout=-10)
+    model = ChatOpenAI(model=OPENAI_TEST_MODEL, stream_chunk_timeout=-10)
     assert model.stream_chunk_timeout == 120.0
     assert any(
         "negative" in r.getMessage().lower()
@@ -278,7 +279,7 @@ def test_zero_stream_chunk_timeout_kwarg_preserved(
 ) -> None:
     """`stream_chunk_timeout=0` is the documented opt-out and must persist."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    model = ChatOpenAI(model=MODEL, stream_chunk_timeout=0)
+    model = ChatOpenAI(model=OPENAI_TEST_MODEL, stream_chunk_timeout=0)
     assert model.stream_chunk_timeout == 0
 
 
@@ -360,13 +361,13 @@ async def test_astream_integration_raises_stream_chunk_timeout_error(
     wouldn't catch that regression.
     """
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    llm = ChatOpenAI(model=MODEL, stream_chunk_timeout=0.05)
+    llm = ChatOpenAI(model=OPENAI_TEST_MODEL, stream_chunk_timeout=0.05)
     fake_chunks = [
         {
             "id": "c1",
             "object": "chat.completion.chunk",
             "created": 1,
-            "model": "gpt-4o",
+            "model": OPENAI_TEST_MODEL,
             "choices": [
                 {
                     "index": 0,
@@ -388,7 +389,7 @@ async def test_astream_integration_raises_stream_chunk_timeout_error(
     ):
         async for _ in llm.astream("hello"):
             pass
-    assert exc_info.value.model_name == MODEL
+    assert exc_info.value.model_name == OPENAI_TEST_MODEL
 
 
 def test_stream_sync_not_wrapped_by_chunk_timeout(
@@ -401,13 +402,13 @@ def test_stream_sync_not_wrapped_by_chunk_timeout(
     Completion without error proves the contract.
     """
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
-    llm = ChatOpenAI(model=MODEL, stream_chunk_timeout=0.01)
+    llm = ChatOpenAI(model=OPENAI_TEST_MODEL, stream_chunk_timeout=0.01)
     fake_chunks = [
         {
             "id": "c1",
             "object": "chat.completion.chunk",
             "created": 1,
-            "model": "gpt-4o",
+            "model": OPENAI_TEST_MODEL,
             "choices": [
                 {
                     "index": 0,
@@ -420,7 +421,7 @@ def test_stream_sync_not_wrapped_by_chunk_timeout(
             "id": "c2",
             "object": "chat.completion.chunk",
             "created": 1,
-            "model": "gpt-4o",
+            "model": OPENAI_TEST_MODEL,
             "choices": [
                 {"index": 0, "delta": {}, "finish_reason": "stop"},
             ],
@@ -435,3 +436,94 @@ def test_stream_sync_not_wrapped_by_chunk_timeout(
     with patch.object(llm, "client", mock_client):
         chunks = list(llm.stream("hello"))
     assert chunks, "sync stream should have delivered chunks"
+
+
+async def _hang(*_args: Any, **_kwargs: Any) -> None:
+    await asyncio.sleep(1)
+    pytest.fail("Expected the stream-open timeout to fire")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_response_headers", [False, True])
+@pytest.mark.parametrize("use_responses_api", [False, True])
+async def test_astream_times_out_waiting_for_stream_open(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    include_response_headers: bool,
+    use_responses_api: bool,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    llm = ChatOpenAI(
+        model=OPENAI_TEST_MODEL,
+        stream_chunk_timeout=0.05,
+        include_response_headers=include_response_headers,
+        use_responses_api=use_responses_api,
+    )
+    client = MagicMock()
+    target = client.with_raw_response if include_response_headers else client
+    if use_responses_api:
+        target.responses.create = _hang
+    else:
+        target.create = _hang
+    attr = "root_async_client" if use_responses_api else "async_client"
+    with (
+        patch.object(llm, attr, client),
+        pytest.raises(StreamChunkTimeoutError) as exc_info,
+    ):
+        async for _ in llm.astream("hello"):
+            pass
+    assert exc_info.value.chunks_received == 0
+    assert exc_info.value.model_name == OPENAI_TEST_MODEL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_chunk_timeout", [0.05, None, 0])
+async def test_astream_stream_open_timeout_includes_sdk_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+    stream_chunk_timeout: float | None,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    attempts = 0
+
+    def rate_limit(_request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(429, headers={"Retry-After": "0.25"}, json={"error": {}})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(rate_limit)) as client:
+        llm = ChatOpenAI(
+            model=OPENAI_TEST_MODEL,
+            http_async_client=client,
+            max_retries=1,
+            stream_chunk_timeout=stream_chunk_timeout,
+            use_responses_api=False,
+        )
+        error = (
+            StreamChunkTimeoutError if stream_chunk_timeout else openai.RateLimitError
+        )
+        with pytest.raises(error) as exc_info:
+            async for _ in llm.astream("hello"):
+                pass
+
+    assert attempts == (1 if stream_chunk_timeout else 2)
+    if isinstance(exc_info.value, StreamChunkTimeoutError):
+        assert exc_info.value.chunks_received == 0
+
+
+@pytest.mark.asyncio
+async def test_astream_response_format_times_out_waiting_for_stream_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    llm = ChatOpenAI(model=OPENAI_TEST_MODEL, stream_chunk_timeout=0.05)
+    client = MagicMock()
+    manager = client.beta.chat.completions.stream.return_value
+    manager.__aenter__.side_effect = _hang
+    with (
+        patch.object(llm, "root_async_client", client),
+        pytest.raises(StreamChunkTimeoutError) as exc_info,
+    ):
+        async for _ in llm.astream("hello", response_format={"type": "json_object"}):
+            pass
+    assert exc_info.value.chunks_received == 0
+    manager.__aexit__.assert_not_called()

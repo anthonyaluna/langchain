@@ -34,11 +34,33 @@ if TYPE_CHECKING:
 
 MAX_TOKEN_COUNT = 100
 
+# Whether requests route through the LangSmith gateway. Mirrors the truthiness
+# used by `langchain_core`'s gateway resolution.
+_GATEWAY_ENABLED = (os.environ.get("LANGSMITH_GATEWAY") or "").lower() not in (
+    "",
+    "false",
+    "0",
+    "no",
+)
+
+
+def _gateway_or_provider_key() -> str:
+    """Return an API key valid for the endpoint the base URL resolves to.
+
+    When the LangSmith gateway is enabled, requests route through it and must
+    authenticate with the gateway key rather than the provider key.
+    """
+    if _GATEWAY_ENABLED:
+        return os.environ["LANGSMITH_GATEWAY_API_KEY"]
+    return os.environ["OPENAI_API_KEY"]
+
 
 @pytest.mark.scheduled
 def test_chat_openai() -> None:
     """Test ChatOpenAI wrapper."""
     chat = ChatOpenAI(
+        model="gpt-6-luna",
+        reasoning_effort="none",
         temperature=0.7,
         base_url=None,
         organization=None,
@@ -66,7 +88,7 @@ def test_chat_openai_model() -> None:
 
 
 def test_callable_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
-    original_key = os.environ["OPENAI_API_KEY"]
+    original_key = _gateway_or_provider_key()
 
     calls = {"sync": 0}
 
@@ -83,7 +105,7 @@ def test_callable_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 async def test_callable_api_key_async(monkeypatch: pytest.MonkeyPatch) -> None:
-    original_key = os.environ["OPENAI_API_KEY"]
+    original_key = _gateway_or_provider_key()
 
     calls = {"sync": 0, "async": 0}
 
@@ -111,15 +133,22 @@ async def test_callable_api_key_async(monkeypatch: pytest.MonkeyPatch) -> None:
     assert isinstance(async_response, AIMessage)
     assert calls["async"] == 1
 
-    with pytest.raises(ValueError):
-        # We do not create a sync callable from an async one
+    with pytest.raises(ValueError, match="Sync client is not available"):
+        # This intentionally records a failed ChatOpenAI run in scheduled LangSmith
+        # traces: async API-key callables are valid for async methods, but sync
+        # invocation must fail.
         _ = model.invoke("hello")
 
 
 @pytest.mark.parametrize("use_responses_api", [False, True])
 def test_chat_openai_system_message(use_responses_api: bool) -> None:
     """Test ChatOpenAI wrapper with system message."""
-    chat = ChatOpenAI(use_responses_api=use_responses_api, max_tokens=MAX_TOKEN_COUNT)  # type: ignore[call-arg]
+    chat = ChatOpenAI(
+        model="gpt-6-luna",
+        reasoning_effort="none",
+        use_responses_api=use_responses_api,
+        max_tokens=MAX_TOKEN_COUNT,
+    )  # type: ignore[call-arg]
     system_message = SystemMessage(content="You are to chat with the user.")
     human_message = HumanMessage(content="Hello")
     response = chat.invoke([system_message, human_message])
@@ -130,7 +159,9 @@ def test_chat_openai_system_message(use_responses_api: bool) -> None:
 @pytest.mark.scheduled
 def test_chat_openai_generate() -> None:
     """Test ChatOpenAI wrapper with generate."""
-    chat = ChatOpenAI(max_tokens=MAX_TOKEN_COUNT, n=2)  # type: ignore[call-arg]
+    chat = ChatOpenAI(
+        model="gpt-6-luna", reasoning_effort="none", max_tokens=MAX_TOKEN_COUNT, n=2
+    )  # type: ignore[call-arg]
     message = HumanMessage(content="Hello")
     response = chat.generate([[message], [message]])
     assert isinstance(response, LLMResult)
@@ -147,7 +178,9 @@ def test_chat_openai_generate() -> None:
 @pytest.mark.scheduled
 def test_chat_openai_multiple_completions() -> None:
     """Test ChatOpenAI wrapper with multiple completions."""
-    chat = ChatOpenAI(max_tokens=MAX_TOKEN_COUNT, n=5)  # type: ignore[call-arg]
+    chat = ChatOpenAI(
+        model="gpt-6-luna", reasoning_effort="none", max_tokens=MAX_TOKEN_COUNT, n=5
+    )  # type: ignore[call-arg]
     message = HumanMessage(content="Hello")
     response = chat._generate([message])
     assert isinstance(response, ChatResult)
@@ -164,6 +197,8 @@ def test_chat_openai_streaming(use_responses_api: bool) -> None:
     callback_handler = FakeCallbackHandler()
     callback_manager = CallbackManager([callback_handler])
     chat = ChatOpenAI(
+        model="gpt-6-luna",
+        reasoning_effort="none",
         max_tokens=MAX_TOKEN_COUNT,  # type: ignore[call-arg]
         streaming=True,
         temperature=0,
@@ -190,16 +225,24 @@ def test_chat_openai_streaming_generation_info() -> None:
 
     callback = _FakeCallback()
     callback_manager = CallbackManager([callback])
-    chat = ChatOpenAI(max_tokens=2, temperature=0, callbacks=callback_manager)  # type: ignore[call-arg]
-    list(chat.stream("hi"))
+    chat = ChatOpenAI(
+        model="gpt-6-luna",
+        reasoning_effort="none",
+        max_tokens=MAX_TOKEN_COUNT,
+        temperature=0,
+        callbacks=callback_manager,
+    )  # type: ignore[call-arg]
+    chunks = list(chat.stream("hi"))
     generation = callback.saved_things["generation"]
-    # `Hello!` is two tokens, assert that is what is returned
-    assert generation.generations[0][0].text == "Hello!"
+    assert generation.generations[0][0].text
+    assert generation.generations[0][0].text == "".join(chunk.text for chunk in chunks)
 
 
 def test_chat_openai_llm_output_contains_model_name() -> None:
     """Test llm_output contains model_name."""
-    chat = ChatOpenAI(max_tokens=MAX_TOKEN_COUNT)  # type: ignore[call-arg]
+    chat = ChatOpenAI(
+        model="gpt-6-luna", reasoning_effort="none", max_tokens=MAX_TOKEN_COUNT
+    )  # type: ignore[call-arg]
     message = HumanMessage(content="Hello")
     llm_result = chat.generate([[message]])
     assert llm_result.llm_output is not None
@@ -208,7 +251,12 @@ def test_chat_openai_llm_output_contains_model_name() -> None:
 
 def test_chat_openai_streaming_llm_output_contains_model_name() -> None:
     """Test llm_output contains model_name."""
-    chat = ChatOpenAI(max_tokens=MAX_TOKEN_COUNT, streaming=True)  # type: ignore[call-arg]
+    chat = ChatOpenAI(
+        model="gpt-6-luna",
+        reasoning_effort="none",
+        max_tokens=MAX_TOKEN_COUNT,
+        streaming=True,
+    )  # type: ignore[call-arg]
     message = HumanMessage(content="Hello")
     llm_result = chat.generate([[message]])
     assert llm_result.llm_output is not None
@@ -225,7 +273,12 @@ def test_chat_openai_invalid_streaming_params() -> None:
 @pytest.mark.parametrize("use_responses_api", [False, True])
 async def test_openai_abatch_tags(use_responses_api: bool) -> None:
     """Test batch tokens from ChatOpenAI."""
-    llm = ChatOpenAI(max_tokens=MAX_TOKEN_COUNT, use_responses_api=use_responses_api)  # type: ignore[call-arg]
+    llm = ChatOpenAI(
+        model="gpt-6-luna",
+        reasoning_effort="none",
+        max_tokens=MAX_TOKEN_COUNT,
+        use_responses_api=use_responses_api,
+    )  # type: ignore[call-arg]
 
     result = await llm.abatch(
         ["I'm Pickle Rick", "I'm not Pickle Rick"], config={"tags": ["foo"]}
@@ -238,7 +291,7 @@ async def test_openai_abatch_tags(use_responses_api: bool) -> None:
 def test_openai_invoke() -> None:
     """Test invoke tokens from ChatOpenAI."""
     llm = ChatOpenAI(
-        model="gpt-5-nano",
+        model="gpt-6-luna",
         service_tier="flex",  # Also test service_tier
         max_retries=3,  # Add retries for 503 capacity errors
     )
@@ -258,7 +311,7 @@ def test_openai_invoke() -> None:
     flex_output = usage_metadata.get("output_token_details", {}).get("flex")
     assert isinstance(flex_output, int)
     assert flex_output > 0
-    # GPT-5-nano/reasoning model specific. Remove if model used in test changes.
+    # GPT-6 Luna/reasoning model specific. Remove if model used in test changes.
     flex_reasoning = usage_metadata.get("output_token_details", {}).get(
         "flex_reasoning"
     )
@@ -271,7 +324,7 @@ def test_openai_invoke() -> None:
 def test_stream() -> None:
     """Test streaming tokens from OpenAI."""
     llm = ChatOpenAI(
-        model="gpt-5-nano",
+        model="gpt-6-luna",
         service_tier="flex",  # Also test service_tier
         max_retries=3,  # Add retries for 503 capacity errors
     )
@@ -364,7 +417,10 @@ async def test_astream() -> None:
             assert full.usage_metadata["input_tokens"] > 0
             assert full.usage_metadata["output_tokens"] > 0
             assert full.usage_metadata["total_tokens"] > 0
-        else:
+        # The LangSmith gateway always emits a usage chunk regardless of
+        # `stream_options.include_usage`, so the opt-out assertions below only
+        # hold when not routing through it.
+        elif not _GATEWAY_ENABLED:
             assert chunks_with_token_counts == 0
             assert full.usage_metadata is None
 
@@ -398,7 +454,7 @@ async def test_astream() -> None:
 @pytest.mark.parametrize("streaming", [False, True])
 def test_flex_usage_responses(streaming: bool) -> None:
     llm = ChatOpenAI(
-        model="gpt-5-nano",
+        model="gpt-6-luna",
         service_tier="flex",
         max_retries=3,
         use_responses_api=True,
@@ -419,7 +475,7 @@ def test_flex_usage_responses(streaming: bool) -> None:
 
 async def test_abatch_tags() -> None:
     """Test batch tokens from ChatOpenAI."""
-    llm = ChatOpenAI()
+    llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="none")
 
     result = await llm.abatch(
         ["I'm Pickle Rick", "I'm not Pickle Rick"], config={"tags": ["foo"]}
@@ -429,7 +485,7 @@ async def test_abatch_tags() -> None:
 
 
 def test_response_metadata() -> None:
-    llm = ChatOpenAI()
+    llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="none")
     result = llm.invoke([HumanMessage(content="I'm PickleRick")], logprobs=True)
     assert result.response_metadata
     assert all(
@@ -447,7 +503,7 @@ def test_response_metadata() -> None:
 
 
 async def test_async_response_metadata() -> None:
-    llm = ChatOpenAI()
+    llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="none")
     result = await llm.ainvoke([HumanMessage(content="I'm PickleRick")], logprobs=True)
     assert result.response_metadata
     assert all(
@@ -465,7 +521,7 @@ async def test_async_response_metadata() -> None:
 
 
 def test_response_metadata_streaming() -> None:
-    llm = ChatOpenAI()
+    llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="none")
     full: BaseMessageChunk | None = None
     for chunk in llm.stream("I'm Pickle Rick", logprobs=True):
         assert isinstance(chunk.content, str)
@@ -478,7 +534,7 @@ def test_response_metadata_streaming() -> None:
 
 
 async def test_async_response_metadata_streaming() -> None:
-    llm = ChatOpenAI()
+    llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="none")
     full: BaseMessageChunk | None = None
     async for chunk in llm.astream("I'm Pickle Rick", logprobs=True):
         assert isinstance(chunk.content, str)
@@ -507,7 +563,12 @@ class MakeASandwich(BaseModel):
 
 
 def test_tool_use() -> None:
-    llm = ChatOpenAI(model="gpt-5-nano", temperature=0)
+    llm = ChatOpenAI(
+        model="gpt-6-luna",
+        reasoning_effort="none",
+        temperature=0,
+        use_responses_api=False,
+    )
     llm_with_tool = llm.bind_tools(tools=[GenerateUsername], tool_choice=True)
     msgs: list = [HumanMessage("Sally has green hair, what would her username be?")]
     ai_msg = llm_with_tool.invoke(msgs)
@@ -536,7 +597,10 @@ def test_tool_use() -> None:
     assert len(gathered.tool_call_chunks) == 1
     tool_call_chunk = gathered.tool_call_chunks[0]
     assert "args" in tool_call_chunk
-    assert gathered.content_blocks == gathered.tool_calls
+    tool_call_blocks = [
+        block for block in gathered.content_blocks if block["type"] == "tool_call"
+    ]
+    assert tool_call_blocks == gathered.tool_calls
 
     streaming_tool_msg = ToolMessage(
         "sally_green_hair", tool_call_id=gathered.tool_calls[0]["id"]
@@ -549,7 +613,10 @@ def test_tool_use() -> None:
 def test_manual_tool_call_msg(use_responses_api: bool) -> None:
     """Test passing in manually construct tool call message."""
     llm = ChatOpenAI(
-        model="gpt-5-nano", temperature=0, use_responses_api=use_responses_api
+        model="gpt-6-luna",
+        reasoning_effort="none",
+        temperature=0,
+        use_responses_api=use_responses_api,
     )
     llm_with_tool = llm.bind_tools(tools=[GenerateUsername])
     msgs: list = [
@@ -598,7 +665,10 @@ def test_manual_tool_call_msg(use_responses_api: bool) -> None:
 def test_bind_tools_tool_choice(use_responses_api: bool) -> None:
     """Test passing in manually construct tool call message."""
     llm = ChatOpenAI(
-        model="gpt-5-nano", temperature=0, use_responses_api=use_responses_api
+        model="gpt-6-luna",
+        reasoning_effort="none",
+        temperature=0,
+        use_responses_api=use_responses_api,
     )
     for tool_choice in ("any", "required"):
         llm_with_tools = llm.bind_tools(
@@ -613,7 +683,7 @@ def test_bind_tools_tool_choice(use_responses_api: bool) -> None:
 
 
 def test_disable_parallel_tool_calling() -> None:
-    llm = ChatOpenAI(model="gpt-5-nano")
+    llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="none")
     llm_with_tools = llm.bind_tools([GenerateUsername], parallel_tool_calls=False)
     result = llm_with_tools.invoke(
         "Use the GenerateUsername tool to generate user names for:\n\n"
@@ -624,7 +694,7 @@ def test_disable_parallel_tool_calling() -> None:
     assert len(result.tool_calls) == 1
 
 
-@pytest.mark.parametrize("model", ["gpt-4o-mini", "o1", "gpt-4", "gpt-5-nano"])
+@pytest.mark.parametrize("model", ["gpt-4o-mini", "gpt-4.1-mini", "gpt-6-luna"])
 def test_openai_structured_output(model: str) -> None:
     class MyModel(BaseModel):
         """A Person"""
@@ -663,7 +733,10 @@ def test_openai_proxy() -> None:
 def test_openai_response_headers(use_responses_api: bool) -> None:
     """Test ChatOpenAI response headers."""
     chat_openai = ChatOpenAI(
-        include_response_headers=True, use_responses_api=use_responses_api
+        model="gpt-6-luna",
+        reasoning_effort="none",
+        include_response_headers=True,
+        use_responses_api=use_responses_api,
     )
     query = "I'm Pickle Rick"
     result = chat_openai.invoke(query, max_tokens=MAX_TOKEN_COUNT)  # type: ignore[call-arg]
@@ -687,7 +760,10 @@ def test_openai_response_headers(use_responses_api: bool) -> None:
 async def test_openai_response_headers_async(use_responses_api: bool) -> None:
     """Test ChatOpenAI response headers."""
     chat_openai = ChatOpenAI(
-        include_response_headers=True, use_responses_api=use_responses_api
+        model="gpt-6-luna",
+        reasoning_effort="none",
+        include_response_headers=True,
+        use_responses_api=use_responses_api,
     )
     query = "I'm Pickle Rick"
     result = await chat_openai.ainvoke(query, max_tokens=MAX_TOKEN_COUNT)  # type: ignore[call-arg]
@@ -778,7 +854,7 @@ def test_image_token_counting_png() -> None:
 @pytest.mark.parametrize("use_responses_api", [False, True])
 @pytest.mark.parametrize(
     ("model", "method"),
-    [("gpt-4o", "function_calling"), ("gpt-4o-2024-08-06", "json_schema")],
+    [("gpt-4.1-mini", "function_calling"), ("gpt-4.1-mini", "json_schema")],
 )
 def test_structured_output_strict(
     model: str,
@@ -821,7 +897,7 @@ def test_structured_output_strict(
 
 
 @pytest.mark.parametrize("use_responses_api", [False, True])
-@pytest.mark.parametrize(("model", "method"), [("gpt-4o-2024-08-06", "json_schema")])
+@pytest.mark.parametrize(("model", "method"), [("gpt-4.1-mini", "json_schema")])
 def test_nested_structured_output_strict(
     model: str, method: Literal["json_schema"], use_responses_api: bool
 ) -> None:
@@ -869,7 +945,7 @@ def test_json_schema_openai_format(
     strict: bool, method: Literal["json_schema", "function_calling"]
 ) -> None:
     """Test we can pass in OpenAI schema format specifying strict."""
-    llm = ChatOpenAI(model="gpt-5-nano")
+    llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="none")
     schema = {
         "name": "get_weather",
         "description": "Fetches the weather in the given location",
@@ -991,7 +1067,7 @@ def test_prediction_tokens() -> None:
     """
     )
 
-    llm = ChatOpenAI(model="gpt-4.1-nano")
+    llm = ChatOpenAI(model="gpt-4.1-mini")
     query = (
         "Replace the Username property with an Email property. "
         "Respond only with code, and with no markdown formatting."
@@ -1010,18 +1086,18 @@ def test_prediction_tokens() -> None:
 
 
 @pytest.mark.parametrize("use_responses_api", [False, True])
-def test_stream_o_series(use_responses_api: bool) -> None:
+def test_stream_reasoning_model(use_responses_api: bool) -> None:
     list(
-        ChatOpenAI(model="o3-mini", use_responses_api=use_responses_api).stream(
+        ChatOpenAI(model="gpt-6-luna", use_responses_api=use_responses_api).stream(
             "how are you"
         )
     )
 
 
 @pytest.mark.parametrize("use_responses_api", [False, True])
-async def test_astream_o_series(use_responses_api: bool) -> None:
+async def test_astream_reasoning_model(use_responses_api: bool) -> None:
     async for _ in ChatOpenAI(
-        model="o3-mini", use_responses_api=use_responses_api
+        model="gpt-6-luna", use_responses_api=use_responses_api
     ).astream("how are you"):
         pass
 
@@ -1033,7 +1109,7 @@ class Foo(BaseModel):
 def test_stream_response_format() -> None:
     full: BaseMessageChunk | None = None
     chunks = []
-    for chunk in ChatOpenAI(model="gpt-5-nano").stream(
+    for chunk in ChatOpenAI(model="gpt-6-luna").stream(
         "how are ya", response_format=Foo
     ):
         chunks.append(chunk)
@@ -1050,7 +1126,7 @@ def test_stream_response_format() -> None:
 async def test_astream_response_format() -> None:
     full: BaseMessageChunk | None = None
     chunks = []
-    async for chunk in ChatOpenAI(model="gpt-5-nano").astream(
+    async for chunk in ChatOpenAI(model="gpt-6-luna").astream(
         "how are ya", response_format=Foo
     ):
         chunks.append(chunk)
@@ -1064,40 +1140,39 @@ async def test_astream_response_format() -> None:
     assert parsed.response == parsed_content["response"]
 
 
-@pytest.mark.parametrize("use_responses_api", [False, True])
-@pytest.mark.parametrize("use_max_completion_tokens", [True, False])
-def test_o1(use_max_completion_tokens: bool, use_responses_api: bool) -> None:
-    # o1 models need higher token limits for reasoning
-    o1_token_limit = 1000
-    if use_max_completion_tokens:
-        kwargs: dict = {"max_completion_tokens": o1_token_limit}
-    else:
-        kwargs = {"max_tokens": o1_token_limit}
-    response = ChatOpenAI(
-        model="o1",
-        reasoning_effort="low",
-        use_responses_api=use_responses_api,
-        **kwargs,
-    ).invoke(
-        [
-            {"role": "developer", "content": "respond in all caps"},
-            {"role": "user", "content": "HOW ARE YOU"},
-        ]
-    )
-    assert isinstance(response, AIMessage)
-    assert isinstance(response.text, str)
-    assert response.text.upper() == response.text
-
-
 @pytest.mark.scheduled
-def test_o1_stream_default_works() -> None:
-    result = list(ChatOpenAI(model="o1").stream("say 'hi'"))
+def test_reasoning_model_stream_default_works() -> None:
+    result = list(ChatOpenAI(model="gpt-6-luna").stream("say 'hi'"))
     assert len(result) > 0
+
+
+def test_reasoning_effort_parameter() -> None:
+    """Test that the standard `reasoning_effort` parameter is accepted by the API."""
+    llm = ChatOpenAI(model="gpt-6-luna", reasoning_effort="low")
+
+    result = llm.invoke("Say hello in one sentence")
+
+    assert isinstance(result.content, str)
+    assert len(result.content) > 0
+    assert result.usage_metadata is not None
+    assert result.usage_metadata["input_tokens"] > 0
+    assert result.usage_metadata["output_tokens"] > 0
+
+
+def test_reasoning_effort_call_time_kwarg() -> None:
+    """Test that `reasoning_effort` is accepted as a call-time kwarg."""
+    llm = ChatOpenAI(model="gpt-6-luna")
+
+    result = llm.invoke("Say hello in one sentence", reasoning_effort="low")
+
+    assert isinstance(result.content, str)
+    assert len(result.content) > 0
+    assert result.usage_metadata is not None
 
 
 @pytest.mark.flaky(retries=3, delay=1)
 def test_multi_party_conversation() -> None:
-    llm = ChatOpenAI(model="gpt-5-nano")
+    llm = ChatOpenAI(model="gpt-6-luna")
     messages = [
         HumanMessage("Hi, I have black hair.", name="Alice"),
         HumanMessage("Hi, I have brown hair.", name="Bob"),
@@ -1122,9 +1197,9 @@ class ResponseFormatDict(TypedDict):
     "schema", [ResponseFormat, ResponseFormat.model_json_schema(), ResponseFormatDict]
 )
 def test_structured_output_and_tools(schema: Any) -> None:
-    llm = ChatOpenAI(model="gpt-5-nano", verbosity="low").bind_tools(
-        [GenerateUsername], strict=True, response_format=schema
-    )
+    llm = ChatOpenAI(
+        model="gpt-6-luna", reasoning_effort="none", verbosity="low"
+    ).bind_tools([GenerateUsername], strict=True, response_format=schema)
 
     response = llm.invoke("What weighs more, a pound of feathers or a pound of gold?")
     if schema == ResponseFormat:
@@ -1150,7 +1225,9 @@ def test_structured_output_and_tools(schema: Any) -> None:
 
 
 def test_tools_and_structured_output() -> None:
-    llm = ChatOpenAI(model="gpt-5-nano").with_structured_output(
+    llm = ChatOpenAI(
+        model="gpt-6-luna", reasoning_effort="none"
+    ).with_structured_output(
         ResponseFormat, strict=True, include_raw=True, tools=[GenerateUsername]
     )
 
@@ -1183,7 +1260,9 @@ def test_tools_and_structured_output() -> None:
 @pytest.mark.scheduled
 def test_prompt_cache_key_invoke() -> None:
     """Test that `prompt_cache_key` works with invoke calls."""
-    chat = ChatOpenAI(model="gpt-5-nano", max_completion_tokens=500)
+    chat = ChatOpenAI(
+        model="gpt-6-luna", reasoning_effort="none", max_completion_tokens=500
+    )
     messages = [HumanMessage("Say hello")]
 
     # Test that invoke works with prompt_cache_key parameter
@@ -1207,20 +1286,62 @@ def test_prompt_cache_key_usage_methods_integration() -> None:
     messages = [HumanMessage("Say hi")]
 
     # Test keyword argument method
-    chat = ChatOpenAI(model="gpt-5-nano", max_completion_tokens=10)
+    chat = ChatOpenAI(
+        model="gpt-6-luna", reasoning_effort="none", max_completion_tokens=10
+    )
     response = chat.invoke(messages, prompt_cache_key="integration-test-v1")
     assert isinstance(response, AIMessage)
     assert isinstance(response.content, str)
 
     # Test model-level via model_kwargs
     chat_model_level = ChatOpenAI(
-        model="gpt-5-nano",
+        model="gpt-6-luna",
+        reasoning_effort="none",
         max_completion_tokens=10,
         model_kwargs={"prompt_cache_key": "integration-model-level-v1"},
     )
     response_model_level = chat_model_level.invoke(messages)
     assert isinstance(response_model_level, AIMessage)
     assert isinstance(response_model_level.content, str)
+
+
+@pytest.mark.scheduled
+@pytest.mark.flaky(retries=3, delay=1)
+def test_explicit_prompt_cache_breakpoint_invoke() -> None:
+    """Explicit cache breakpoints produce a cache read on a repeated prefix.
+
+    Uses a long, stable prefix marked with a `prompt_cache_breakpoint` and
+    `prompt_cache_options={"mode": "explicit"}`. The first invocation writes the
+    cache and the second should read it back.
+    """
+    chat = ChatOpenAI(
+        model="gpt-5.6-sol",
+        max_completion_tokens=16,
+        prompt_cache_options={"mode": "explicit"},
+    )
+    # A prefix long enough to exceed OpenAI's minimum cacheable prompt length.
+    stable_prefix = "Stable, cacheable instructions and reference material. " * 400
+    messages = [
+        HumanMessage(
+            content=[
+                {
+                    "type": "text",
+                    "text": stable_prefix,
+                    "prompt_cache_breakpoint": {"mode": "explicit"},
+                },
+                {"type": "text", "text": "Say hello."},
+            ]
+        )
+    ]
+
+    first = chat.invoke(messages)
+    assert isinstance(first, AIMessage)
+
+    second = chat.invoke(messages)
+    assert isinstance(second, AIMessage)
+    assert second.usage_metadata is not None
+    cache_read = second.usage_metadata["input_token_details"].get("cache_read", 0)
+    assert cache_read > 0
 
 
 class BadModel(BaseModel):
@@ -1303,6 +1424,7 @@ def test_streaming_tool_call_v1_v2_parity() -> None:
         model="gpt-4o-mini",
         temperature=0,
         output_version="v1",
+        stream_usage=False,
     )
     with_tool = llm.bind_tools([_Person], tool_choice="_Person")
     prompt = "Extract: Erick is 27 years old."

@@ -2,11 +2,27 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypeVar
 
-from langchain_core.messages import AIMessage, AnyMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.callbacks import CallbackManager
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    ToolMessage,
+    convert_to_messages,
+)
+from langchain_core.runnables.config import (
+    ensure_config,
+    patch_config,
+    var_child_runnable_config,
+)
+from langgraph.constants import TAG_NOSTREAM
 from langgraph.stream import StreamTransformer
+from langgraph.types import Command
 from typing_extensions import override
 
 from langchain.agents.middleware._redaction import (
@@ -25,15 +41,44 @@ from langchain.agents.middleware.types import (
     AgentMiddleware,
     AgentState,
     ContextT,
+    ModelRequest,
+    ModelResponse,
     ResponseT,
+    ToolCallRequest,
     hook_config,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable, Iterator
 
+    from langchain_core.tools import BaseTool
     from langgraph.runtime import Runtime
     from langgraph.stream._types import ProtocolEvent
+
+_MessageT = TypeVar("_MessageT", bound=BaseMessage)
+
+
+@contextmanager
+def _hidden_from_stream() -> Iterator[None]:
+    # Tags the calls rather than the model, so a model that a later middleware swaps
+    # in is covered too. The tag rides on the callbacks: a model bound with its own
+    # tags replaces `config["tags"]`.
+    config = ensure_config()
+    callbacks = CallbackManager.configure(config.get("callbacks"), inheritable_tags=[TAG_NOSTREAM])
+    token = var_child_runnable_config.set(patch_config(config, callbacks=callbacks))
+    try:
+        yield
+    finally:
+        var_child_runnable_config.reset(token)
+
+
+def _hide_tool_from_stream(tool: BaseTool) -> BaseTool:
+    # A copy, because `ToolNode` invokes the tool with the config it captured before
+    # any wrapper ran, so a tag set around the call would not reach it.
+    tags = tool.tags or []
+    if TAG_NOSTREAM in tags:
+        return tool
+    return tool.model_copy(update={"tags": [*tags, TAG_NOSTREAM]})
 
 
 _DEFAULT_STREAM_LOOKBACK = 128
@@ -48,14 +93,15 @@ are typically well under 100) while bounding first-token latency.
 
 
 class _PIIStreamTransformer(StreamTransformer):
-    """Mutates `content-block-delta` text on `messages` events in flight.
+    """Mutates `content-block-delta` text and tool-call args in flight.
 
     Runs before built-in stream transformers so the redacted text is what
     every downstream consumer sees — both the main protocol event log and
     the `run.messages` projection that `MessagesTransformer` snapshots into.
 
-    Holds a sliding buffer of the most recent text per (run_id, content
-    block index) so PII patterns that straddle delta boundaries are caught.
+    Holds a sliding buffer of the most recent text or tool-call args per
+    (run_id, content block index) so PII patterns that straddle delta
+    boundaries are caught.
     Anything older than `lookback` characters is redacted with the resolved
     rule's strategy and emitted as the new delta text; the trailing tail
     stays in the buffer until a later delta extends it past the cap or the
@@ -75,7 +121,8 @@ class _PIIStreamTransformer(StreamTransformer):
         super().__init__(scope)
         self._rule = rule
         self._lookback = lookback
-        # Text/reasoning deltas keyed by `(run_id, content_block_index)`.
+        # Text/reasoning/tool-call-args deltas keyed by
+        # `(run_id, content_block_index)`.
         self._buffers: dict[tuple[str, int], str] = {}
         # Tool-output-delta buffers keyed by `tool_call_id`. Held in a
         # separate dict so `_drop_run` on the messages channel can't
@@ -335,13 +382,19 @@ class _PIIStreamTransformer(StreamTransformer):
             # `(run_id, index)` naturally disjoint from text-delta keys.
             self._mutate_string_field_delta(delta, payload, run_id, "reasoning")
             return
+        if delta_type == "tool-call-delta":
+            # Tool-call args slices append, like text, so they get the
+            # same lookback buffer. The withheld tail surfaces on
+            # `content-block-finish`, whose parsed args are redacted.
+            self._mutate_string_field_delta(delta, payload, run_id, "args")
+            return
         if delta_type == "block-delta":
             fields = delta.get("fields")
             if isinstance(fields, dict) and fields.get("type") in {
                 "tool_call_chunk",
                 "server_tool_call_chunk",
             }:
-                self._mutate_tool_call_chunk_delta(fields)
+                self._mutate_tool_call_chunk_delta(fields, payload, run_id)
         # Other delta types (`data-delta`, vendor block types) pass
         # through. The pre-streaming middleware scrubbed `.content` text
         # on state messages only; binary payloads and provider-specific
@@ -356,8 +409,9 @@ class _PIIStreamTransformer(StreamTransformer):
     ) -> None:
         """Apply the lookback-buffer redaction to a string field on a delta.
 
-        Shared by `text-delta` (`field="text"`) and `reasoning-delta`
-        (`field="reasoning"`). Buffer is keyed by `(run_id, block_index)`;
+        Shared by `text-delta` (`field="text"`), `reasoning-delta`
+        (`field="reasoning"`) and `tool-call-delta` (`field="args"`).
+        Buffer is keyed by `(run_id, block_index)`;
         block indices are unique within a message so different block
         types share the same key space without collision.
         """
@@ -388,14 +442,19 @@ class _PIIStreamTransformer(StreamTransformer):
         self._buffers[key] = combined[emit_end:]
         delta[field] = combined[:emit_end]
 
-    def _mutate_tool_call_chunk_delta(self, fields: dict[str, Any]) -> None:
+    def _mutate_tool_call_chunk_delta(
+        self,
+        fields: dict[str, Any],
+        payload: dict[str, Any],
+        run_id: str,
+    ) -> None:
         """Redact cumulative tool-call args with lookback withholding.
 
-        Each `tool_call_chunk` `block-delta` event carries the full
-        accumulated args string (verified against `_compat_bridge.py`
-        — `delta_source = current` for these block types — and against
-        the consumer-side `_merge_block_delta_into_store`, which
-        replaces wholesale rather than appends).
+        Cores that predate `tool-call-delta` stream tool-call args as
+        `block-delta` events whose `args` carry the full accumulated
+        string, which consumers apply as a replacement. Cores that emit
+        `tool-call-delta` slices go through `_mutate_string_field_delta`
+        instead.
 
         Detection runs on the full cumulative args so any complete PII
         anywhere in the string is redacted before emission. Lookback
@@ -415,6 +474,10 @@ class _PIIStreamTransformer(StreamTransformer):
         emit prefix — same residual exposure as PII longer than
         the lookback window on the text path. The `content-block-finish`
         snapshot redaction is the backstop.
+
+        A replacement becomes the prefix that later `tool-call-delta`
+        slices for the block append to, so the withheld tail is kept as
+        that block's lookback buffer.
         """
         args = fields.get("args")
         if not isinstance(args, str) or not args:
@@ -429,6 +492,9 @@ class _PIIStreamTransformer(StreamTransformer):
 
         emit_end = max(0, len(args) - self._lookback)
         fields["args"] = args[:emit_end]
+        index = payload.get("index")
+        if isinstance(index, int):
+            self._buffers[run_id, index] = args[emit_end:]
 
     def _finalize_block(self, payload: dict[str, Any], run_id: str) -> None:
         index = payload.get("index")
@@ -520,6 +586,17 @@ class PIIMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT, ResponseT])
     | `mask`   | No                  | Human readability, customer service UIs |
     | `hash`   | Yes (pseudonymous)  | Analytics, debugging                    |
 
+    Every `PIIMiddleware`, including one that only checks input, wraps the agent's
+    model and tool calls. As a result:
+
+    - A tool-less agent gets a `tools` node.
+    - A tool-less agent whose model returns a tool call gets an error `ToolMessage` and
+        calls the model again instead of ending.
+    - `create_agent` skips its check for unknown tools added by middleware: instead of a
+        `ValueError`, such a tool is offered to the model and calling it gives an error
+        `ToolMessage`.
+    - Traces show `PIIMiddleware[...]` wrapper spans.
+
     Example:
         ```python
         from langchain.agents.middleware import PIIMiddleware
@@ -590,32 +667,22 @@ class PIIMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT, ResponseT])
             apply_to_input: Whether to check user messages before model call.
             apply_to_output: Whether to check AI messages after model call.
 
-                When `True`, a stream transformer is also installed so
-                that every wire surface of an agent run is redacted in
-                flight:
-
-                * Streamed AI text deltas (`content-block-delta` of type
-                  `text-delta`)
-                * Streamed tool-call arguments (`content-block-delta`
-                  with `tool_call_chunk` / `server_tool_call_chunk`
-                  fields, plus the finalized `tool_call` content block
-                  on `content-block-finish`)
-                * Tool execution events on the `tools` channel
-                  (`tool-started.input`, `tool-output-delta`,
-                  `tool-finished.output`, `tool-error.message`)
-                * State snapshots on the `values` channel — message
-                  lists are walked and each message's `.content` is
-                  redacted on a fresh copy (state itself stays intact
-                  for `before_model` / `after_model` to act on
-                  independently)
-
-                State-level redaction via `after_model` (and
-                `before_model` with `apply_to_tool_results`) remains the
-                canonical enforcer; the streaming transformer ensures
-                consumers reading `astream_events(version="v3")` or
-                `run.messages` / `run.tool_calls` / `run.values` never
-                see PII on the wire.
+                The reply is checked before it is written to state or streamed.
+                Model calls made under this middleware, including those of middleware
+                listed after it, are tagged `nostream`, so their tokens are not
+                streamed: the reply arrives as one message. Tool-call arguments and
+                reasoning are not checked and stay as the model wrote them.
+                `astream_events` v1/v2 and tracing still see the raw reply;
+                `stream_events(version="v3")` redacts its own wire.
             apply_to_tool_results: Whether to check tool result messages after tool execution.
+
+                Each result is checked before it is written to state or streamed,
+                including the `ToolMessage`s in a `Command` or list the tool returns. The
+                tool runs as a copy tagged `nostream`, so its calls do not appear in the
+                `tools` stream mode. The copy is shallow, so an attribute the tool
+                reassigns on itself is not kept and a lazily created private client is
+                rebuilt on every call; a tool that a later middleware swaps in is not
+                tagged.
 
         Raises:
             ValueError: If `pii_type` is not built-in and no detector is provided.
@@ -660,13 +727,69 @@ class PIIMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT, ResponseT])
         """Name of the middleware."""
         return f"{self.__class__.__name__}[{self.pii_type}]"
 
-    def _process_content(self, content: str) -> tuple[str, list[PIIMatch]]:
-        """Apply the configured redaction rule to the provided content."""
-        matches = self.detector(content)
-        if not matches:
-            return content, []
-        sanitized = apply_strategy(content, matches, self.strategy)
-        return sanitized, matches
+    def _process_content(
+        self, content: str | list[str | dict[str, Any]]
+    ) -> tuple[str | list[str | dict[str, Any]], bool]:
+        """Apply the configured redaction rule, preserving the shape of `content`.
+
+        Only string leaves are redacted: a plain-string `content` directly, and
+        the `text` of each block in a block-list `content`. Non-text blocks pass
+        through untouched, so block-list content keeps its structure instead of
+        collapsing into the `repr` of the list.
+
+        Args:
+            content: The message content to redact.
+
+        Returns:
+            The redacted content and whether anything was rewritten.
+        """
+        if isinstance(content, str):
+            matches = self.detector(content)
+            if not matches:
+                return content, False
+            return apply_strategy(content, matches, self.strategy), True
+
+        new_blocks: list[str | dict[str, Any]] = []
+        changed = False
+        for block in content:
+            new_block: str | dict[str, Any] = block
+            text = block if isinstance(block, str) else block.get("text")
+            if isinstance(text, str) and (matches := self.detector(text)):
+                redacted = apply_strategy(text, matches, self.strategy)
+                new_block = redacted if isinstance(block, str) else {**block, "text": redacted}
+                changed = True
+            new_blocks.append(new_block)
+        return (new_blocks, True) if changed else (content, False)
+
+    def _redact_message(self, message: _MessageT) -> _MessageT:
+        if not message.content:
+            return message
+        content, changed = self._process_content(message.content)
+        return message.model_copy(update={"content": content}) if changed else message
+
+    def _redact_response(self, response: ModelResponse[ResponseT]) -> ModelResponse[ResponseT]:
+        return replace(
+            response,
+            result=[
+                self._redact_message(message) if isinstance(message, AIMessage) else message
+                for message in response.result
+            ],
+        )
+
+    def _redact_tool_result(self, result: ToolMessage | Command[Any]) -> ToolMessage | Command[Any]:
+        if isinstance(result, list):
+            # `ToolNode` accepts a list of results from one tool; the handler type omits it.
+            return [self._redact_tool_result(item) for item in result]  # type: ignore[return-value]
+        if isinstance(result, ToolMessage):
+            return self._redact_message(result)
+        update = result.update if isinstance(result, Command) else None
+        if not isinstance(update, dict) or not isinstance(update.get("messages"), list):
+            return result
+        messages = [
+            self._redact_message(message) if isinstance(message, ToolMessage) else message
+            for message in convert_to_messages(update["messages"])
+        ]
+        return replace(result, update={**update, "messages": messages})
 
     @hook_config(can_jump_to=["end"])
     @override
@@ -710,18 +833,12 @@ class PIIMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT, ResponseT])
                     break
 
             if last_user_idx is not None and last_user_msg and last_user_msg.content:
-                # Detect PII in message content
-                content = str(last_user_msg.content)
-                new_content, matches = self._process_content(content)
+                new_content, changed = self._process_content(last_user_msg.content)
 
-                if matches:
-                    updated_message: AnyMessage = HumanMessage(
-                        content=new_content,
-                        id=last_user_msg.id,
-                        name=last_user_msg.name,
+                if changed:
+                    new_messages[last_user_idx] = last_user_msg.model_copy(
+                        update={"content": new_content}
                     )
-
-                    new_messages[last_user_idx] = updated_message
                     any_modified = True
 
         # Check tool results if enabled
@@ -742,21 +859,12 @@ class PIIMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT, ResponseT])
                         if not tool_msg.content:
                             continue
 
-                        content = str(tool_msg.content)
-                        new_content, matches = self._process_content(content)
+                        new_content, changed = self._process_content(tool_msg.content)
 
-                        if not matches:
+                        if not changed:
                             continue
 
-                        # Create updated tool message
-                        updated_message = ToolMessage(
-                            content=new_content,
-                            id=tool_msg.id,
-                            name=tool_msg.name,
-                            tool_call_id=tool_msg.tool_call_id,
-                        )
-
-                        new_messages[i] = updated_message
+                        new_messages[i] = tool_msg.model_copy(update={"content": new_content})
                         any_modified = True
 
         if any_modified:
@@ -824,24 +932,13 @@ class PIIMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT, ResponseT])
         if last_ai_idx is None or not last_ai_msg or not last_ai_msg.content:
             return None
 
-        # Detect PII in message content
-        content = str(last_ai_msg.content)
-        new_content, matches = self._process_content(content)
+        new_content, changed = self._process_content(last_ai_msg.content)
 
-        if not matches:
+        if not changed:
             return None
 
-        # Create updated message
-        updated_message = AIMessage(
-            content=new_content,
-            id=last_ai_msg.id,
-            name=last_ai_msg.name,
-            tool_calls=last_ai_msg.tool_calls,
-        )
-
-        # Return updated messages
         new_messages = list(messages)
-        new_messages[last_ai_idx] = updated_message
+        new_messages[last_ai_idx] = last_ai_msg.model_copy(update={"content": new_content})
 
         return {"messages": new_messages}
 
@@ -864,6 +961,102 @@ class PIIMiddleware(AgentMiddleware[AgentState[ResponseT], ContextT, ResponseT])
             PIIDetectionError: If PII is detected and strategy is `'block'`.
         """
         return self.after_model(state, runtime)
+
+    @override
+    def wrap_model_call(
+        self,
+        request: ModelRequest[ContextT],
+        handler: Callable[[ModelRequest[ContextT]], ModelResponse[ResponseT]],
+    ) -> ModelResponse[ResponseT]:
+        """Check AI messages before they are streamed or written to state.
+
+        Args:
+            request: The model request.
+            handler: Callback that runs the model.
+
+        Returns:
+            The model response with PII handled according to strategy.
+
+        Raises:
+            PIIDetectionError: If PII is detected and strategy is `'block'`.
+        """
+        if not self.apply_to_output:
+            return handler(request)
+        with _hidden_from_stream():
+            response = handler(request)
+        return self._redact_response(response)
+
+    @override
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[ContextT],
+        handler: Callable[[ModelRequest[ContextT]], Awaitable[ModelResponse[ResponseT]]],
+    ) -> ModelResponse[ResponseT]:
+        """Async check AI messages before they are streamed or written to state.
+
+        Args:
+            request: The model request.
+            handler: Async callback that runs the model.
+
+        Returns:
+            The model response with PII handled according to strategy.
+
+        Raises:
+            PIIDetectionError: If PII is detected and strategy is `'block'`.
+        """
+        if not self.apply_to_output:
+            return await handler(request)
+        with _hidden_from_stream():
+            response = await handler(request)
+        return self._redact_response(response)
+
+    @override
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        """Check a tool result before it is streamed or written to state.
+
+        Args:
+            request: The tool call request.
+            handler: Callback that runs the tool.
+
+        Returns:
+            The tool result with PII handled according to strategy.
+
+        Raises:
+            PIIDetectionError: If PII is detected and strategy is `'block'`.
+        """
+        if not self.apply_to_tool_results:
+            return handler(request)
+        if request.tool is not None:
+            request = request.override(tool=_hide_tool_from_stream(request.tool))
+        return self._redact_tool_result(handler(request))
+
+    @override
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        """Async check a tool result before it is streamed or written to state.
+
+        Args:
+            request: The tool call request.
+            handler: Async callback that runs the tool.
+
+        Returns:
+            The tool result with PII handled according to strategy.
+
+        Raises:
+            PIIDetectionError: If PII is detected and strategy is `'block'`.
+        """
+        if not self.apply_to_tool_results:
+            return await handler(request)
+        if request.tool is not None:
+            request = request.override(tool=_hide_tool_from_stream(request.tool))
+        return self._redact_tool_result(await handler(request))
 
 
 __all__ = [

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 from abc import ABC, abstractmethod
 from typing import (
@@ -14,6 +15,7 @@ from typing import (
 
 from typing_extensions import override
 
+from langchain_core._api import deprecated
 from langchain_core.language_models import LanguageModelOutput
 from langchain_core.messages import AnyMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, Generation
@@ -21,6 +23,8 @@ from langchain_core.runnables import Runnable, RunnableConfig, RunnableSerializa
 from langchain_core.runnables.config import run_in_executor
 
 if TYPE_CHECKING:
+    import builtins
+
     from langchain_core.prompt_values import PromptValue
 
 T = TypeVar("T")
@@ -68,7 +72,7 @@ class BaseLLMOutputParser(ABC, Generic[T]):
 
 
 class BaseGenerationOutputParser(
-    BaseLLMOutputParser, RunnableSerializable[LanguageModelOutput, T]
+    BaseLLMOutputParser[T], RunnableSerializable[LanguageModelOutput, T]
 ):
     """Base class to parse the output of an LLM call."""
 
@@ -134,7 +138,7 @@ class BaseGenerationOutputParser(
 
 
 class BaseOutputParser(
-    BaseLLMOutputParser, RunnableSerializable[LanguageModelOutput, T]
+    BaseLLMOutputParser[T], RunnableSerializable[LanguageModelOutput, T]
 ):
     """Base class to parse the output of an LLM call.
 
@@ -282,6 +286,12 @@ class BaseOutputParser(
         The return value is parsed from only the first `Generation` in the result, which
         is assumed to be the highest-likelihood `Generation`.
 
+        This method is used by `ainvoke` and `abatch`. The default implementation
+        runs `parse_result` in an executor; it does not call `aparse`. Override this
+        method to provide native async parsing, for example when using async I/O or
+        clients bound to the caller's event loop. Synchronous parsers can use the
+        default implementation.
+
         Args:
             result: A list of `Generation` to be parsed.
 
@@ -298,6 +308,10 @@ class BaseOutputParser(
 
     async def aparse(self, text: str) -> T:
         """Async parse a single string model output into some structure.
+
+        The default implementation runs `parse` in an executor. To use native
+        async parsing through `ainvoke` or `abatch`, override `aparse_result`
+        instead; those entry points do not call this method by default.
 
         Args:
             text: String output of a language model.
@@ -340,8 +354,17 @@ class BaseOutputParser(
         )
         raise NotImplementedError(msg)
 
-    def dict(self, **kwargs: Any) -> dict:
-        """Return dictionary representation of output parser."""
+    @deprecated("1.4.2", alternative="asdict", removal="2.0.0")
+    @override
+    def dict(self, **kwargs: Any) -> builtins.dict[str, Any]:
+        """DEPRECATED - use `asdict()` instead.
+
+        Return a dictionary representation of the output parser.
+        """
+        return self.asdict(**kwargs)
+
+    def asdict(self, **kwargs: Any) -> builtins.dict[str, Any]:
+        """Return a dictionary representation of the output parser."""
         output_parser_dict = super().model_dump(**kwargs)
         with contextlib.suppress(NotImplementedError):
             output_parser_dict["_type"] = self._type

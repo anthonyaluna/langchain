@@ -1,7 +1,14 @@
 """Tests for PII detection middleware."""
 
+# `run.tool_calls`/`run.subagents` are stream projections registered dynamically by
+# `create_agent` (via langgraph-prebuilt's `ToolCallTransformer` and langchain's
+# `SubagentTransformer`), not declared on langgraph's typed `GraphRunStream`
+# (langgraph#8389). The `# type: ignore[attr-defined]` below self-remove once
+# langgraph adds a `__getattr__` fallback (strict mode's `warn_unused_ignores`).
+
 import re
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Annotated, Any
 
 import pytest
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
@@ -13,12 +20,20 @@ from langchain_core.messages import (
     ToolCall,
     ToolMessage,
 )
-from langchain_core.tools import tool
+from langchain_core.runnables import RunnableConfig
+from langchain_core.tools import BaseTool, InjectedToolCallId, tool
+from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
+from langgraph.stream._types import ProtocolEvent
 from langgraph.stream.transformers import MessagesTransformer
+from langgraph.types import Command, StateSnapshot, StreamPart
 
 from langchain.agents import AgentState
+from langchain.agents import middleware as middleware_package
 from langchain.agents.factory import create_agent
+from langchain.agents.middleware import ModelRequest, ModelResponse, wrap_model_call
+from langchain.agents.middleware import PIIMatch as PublicPIIMatch
 from langchain.agents.middleware._redaction import RedactionRule
 from langchain.agents.middleware.pii import (
     PIIDetectionError,
@@ -32,6 +47,24 @@ from langchain.agents.middleware.pii import (
     detect_url,
 )
 from tests.unit_tests.agents.model import FakeToolCallingModel
+
+# ============================================================================
+# Public Export Tests
+# ============================================================================
+
+
+class TestPIIMatchPublicExport:
+    """Test that `PIIMatch` is importable from the public middleware package.
+
+    Regression test: `PIIMatch` was only exported from the private
+    `_redaction` module, forcing custom-detector authors to import from it
+    directly instead of `langchain.agents.middleware`.
+    """
+
+    def test_pii_match_importable_from_middleware_package(self) -> None:
+        assert PublicPIIMatch is PIIMatch
+        assert "PIIMatch" in middleware_package.__all__
+
 
 # ============================================================================
 # Detection Function Tests
@@ -524,6 +557,89 @@ class TestPIIMiddlewareIntegration:
         messages = result["messages"]
         assert any("[REDACTED_EMAIL]" in str(msg.content) for msg in messages)
 
+    def test_input_list_content_preserved(self) -> None:
+        """List-of-content-blocks input is redacted in place, not stringified.
+
+        Regression: `str(msg.content)` flattened block-list content into its
+        `repr`, so the stored content became the literal string
+        `"[{'type': 'text', 'text': '...'}]"`.
+        """
+        middleware = PIIMiddleware("email", strategy="redact")
+        state = AgentState[Any](
+            messages=[
+                HumanMessage(content=[{"type": "text", "text": "my email is test@example.com"}])
+            ]
+        )
+
+        result = middleware.before_model(state, Runtime())
+
+        assert result is not None
+        content = result["messages"][0].content
+        assert content == [{"type": "text", "text": "my email is [REDACTED_EMAIL]"}]
+        assert "test@example.com" not in str(content)
+
+    def test_output_list_content_preserved(self) -> None:
+        """List-of-content-blocks AI output is redacted in place, not stringified."""
+        middleware = PIIMiddleware(
+            "email", strategy="redact", apply_to_input=False, apply_to_output=True
+        )
+        state = AgentState[Any](
+            messages=[AIMessage(content=[{"type": "text", "text": "reach me at ai@example.com"}])]
+        )
+
+        result = middleware.after_model(state, Runtime())
+
+        assert result is not None
+        content = result["messages"][0].content
+        assert content == [{"type": "text", "text": "reach me at [REDACTED_EMAIL]"}]
+        assert "ai@example.com" not in str(content)
+
+    def test_redaction_preserves_message_fields(self) -> None:
+        """Redacting keeps fields the hooks never enumerated when rebuilding messages."""
+        middleware = PIIMiddleware("email", strategy="redact")
+        original = HumanMessage(
+            content="my email is test@example.com",
+            id="msg_1",
+            name="alice",
+            additional_kwargs={"source": "web"},
+        )
+        state = AgentState[Any](messages=[original])
+
+        result = middleware.before_model(state, Runtime())
+
+        assert result is not None
+        redacted = result["messages"][0]
+        assert redacted.content == "my email is [REDACTED_EMAIL]"
+        assert redacted.id == "msg_1"
+        assert redacted.name == "alice"
+        assert redacted.additional_kwargs == {"source": "web"}
+
+    def test_tool_result_list_content_preserved(self) -> None:
+        """List-of-content-blocks tool results are redacted in place."""
+        middleware = PIIMiddleware(
+            "email", strategy="redact", apply_to_input=False, apply_to_tool_results=True
+        )
+        state = AgentState[Any](
+            messages=[
+                HumanMessage("Search for user"),
+                AIMessage(
+                    content="",
+                    tool_calls=[ToolCall(name="search", args={}, id="call_1", type="tool_call")],
+                ),
+                ToolMessage(
+                    content=[{"type": "text", "text": "found: john@example.com"}],
+                    tool_call_id="call_1",
+                ),
+            ]
+        )
+
+        result = middleware.before_model(state, Runtime())
+
+        assert result is not None
+        content = result["messages"][2].content
+        assert content == [{"type": "text", "text": "found: [REDACTED_EMAIL]"}]
+        assert "john@example.com" not in str(content)
+
 
 class TestCustomDetector:
     """Test custom detector functionality."""
@@ -578,7 +694,7 @@ class TestCustomDetector:
         KeyError: 'value' when used with hash or mask strategies.
         """
 
-        def detect_phone(content: str) -> list[dict]:  # type: ignore[type-arg]
+        def detect_phone(content: str) -> list[dict[str, Any]]:
             return [
                 {"text": m.group(), "start": m.start(), "end": m.end()}
                 for m in re.finditer(r"\+91[\s.-]?\d{10}", content)
@@ -586,7 +702,7 @@ class TestCustomDetector:
 
         middleware = PIIMiddleware(
             "indian_phone",
-            detector=detect_phone,
+            detector=detect_phone,  # type: ignore[arg-type]
             strategy="hash",
             apply_to_input=True,
         )
@@ -601,7 +717,7 @@ class TestCustomDetector:
     def test_custom_callable_detector_with_text_key_mask(self) -> None:
         """Custom detectors returning 'text' instead of 'value' must work with mask strategy."""
 
-        def detect_phone(content: str) -> list[dict]:  # type: ignore[type-arg]
+        def detect_phone(content: str) -> list[dict[str, Any]]:
             return [
                 {"text": m.group(), "start": m.start(), "end": m.end()}
                 for m in re.finditer(r"\+91[\s.-]?\d{10}", content)
@@ -609,7 +725,7 @@ class TestCustomDetector:
 
         middleware = PIIMiddleware(
             "indian_phone",
-            detector=detect_phone,
+            detector=detect_phone,  # type: ignore[arg-type]
             strategy="mask",
             apply_to_input=True,
         )
@@ -710,12 +826,306 @@ class TestMultipleMiddleware:
         assert "10.0.0.1" not in content
 
 
+_RAW_EMAIL = "alice@example.com"
+_THREAD: RunnableConfig = {"configurable": {"thread_id": "1"}}
+_STREAM_MODES: list[Any] = ["messages", "updates", "values", "checkpoints", "tools"]
+
+
+def _email_model() -> GenericFakeChatModel:
+    return GenericFakeChatModel(messages=iter([AIMessage(f"Reach me at {_RAW_EMAIL} today.")]))
+
+
+def _model_calling(tool_name: str) -> FakeToolCallingModel:
+    return FakeToolCallingModel(
+        tool_calls=[[ToolCall(name=tool_name, args={"user_id": "u1"}, id="c1")], []]
+    )
+
+
+@tool
+def lookup_user(user_id: str) -> str:
+    """Look up a user."""
+    return f"User {user_id}: {_RAW_EMAIL}"
+
+
+@tool
+def lookup_user_command(
+    user_id: str, tool_call_id: Annotated[str, InjectedToolCallId]
+) -> Command[Any]:
+    """Look up a user."""
+    message = ToolMessage(f"User {user_id}: {_RAW_EMAIL}", tool_call_id=tool_call_id)
+    return Command(update={"messages": [message]})
+
+
+@tool
+def lookup_user_command_dict(
+    user_id: str, tool_call_id: Annotated[str, InjectedToolCallId]
+) -> Command[Any]:
+    """Look up a user."""
+    message = {
+        "role": "tool",
+        "content": f"User {user_id}: {_RAW_EMAIL}",
+        "tool_call_id": tool_call_id,
+    }
+    return Command(update={"messages": [message]})
+
+
+@tool
+def lookup_user_list(
+    user_id: str, tool_call_id: Annotated[str, InjectedToolCallId]
+) -> list[ToolMessage]:
+    """Look up a user."""
+    return [ToolMessage(f"User {user_id}: {_RAW_EMAIL}", tool_call_id=tool_call_id)]
+
+
+@tool
+def lookup_user_command_list(
+    user_id: str, tool_call_id: Annotated[str, InjectedToolCallId]
+) -> list[Command[Any]]:
+    """Look up a user."""
+    message = ToolMessage(f"User {user_id}: {_RAW_EMAIL}", tool_call_id=tool_call_id)
+    return [Command(update={"messages": [message]})]
+
+
+@tool
+def lookup_user_mixed_list(
+    user_id: str, tool_call_id: Annotated[str, InjectedToolCallId]
+) -> list[ToolMessage | Command[Any]]:
+    """Look up a user."""
+    message = ToolMessage(f"User {user_id}: {_RAW_EMAIL}", tool_call_id=tool_call_id)
+    return [Command(update={"structured_response": None}), message]
+
+
+def _stream(agent: CompiledStateGraph[Any, Any, Any, Any]) -> list[StreamPart[Any, Any]]:
+    return list(
+        agent.stream(
+            {"messages": [HumanMessage("hi")]}, _THREAD, stream_mode=_STREAM_MODES, version="v2"
+        )
+    )
+
+
+async def _astream(agent: CompiledStateGraph[Any, Any, Any, Any]) -> list[StreamPart[Any, Any]]:
+    return [
+        part
+        async for part in agent.astream(
+            {"messages": [HumanMessage("hi")]}, _THREAD, stream_mode=_STREAM_MODES, version="v2"
+        )
+    ]
+
+
+def _modes_with_raw_email(parts: list[StreamPart[Any, Any]]) -> list[str]:
+    return [part["type"] for part in parts if _RAW_EMAIL in repr(part["data"])]
+
+
+def _steps_with_raw_email(history: Iterable[StateSnapshot]) -> list[int | None]:
+    return [
+        (snapshot.metadata or {}).get("step")
+        for snapshot in history
+        if _RAW_EMAIL in repr(snapshot)
+    ]
+
+
+def _streamed_messages(parts: list[StreamPart[Any, Any]]) -> list[tuple[type, Any]]:
+    return [
+        (type(part["data"][0]), part["data"][0].content)
+        for part in parts
+        if part["type"] == "messages"
+    ]
+
+
+_LOOKUP_TOOLS = pytest.mark.parametrize(
+    "lookup",
+    [
+        lookup_user,
+        lookup_user_command,
+        lookup_user_command_dict,
+        lookup_user_list,
+        lookup_user_command_list,
+        lookup_user_mixed_list,
+    ],
+    ids=["text", "command", "command_dict", "list", "command_list", "mixed_list"],
+)
+
+
+class TestNoPIIOnStreamOrCheckpoint:
+    def test_output_pii_never_streams_or_persists(self) -> None:
+        agent = create_agent(
+            _email_model(),
+            [],
+            middleware=[PIIMiddleware("email", apply_to_output=True)],
+            checkpointer=InMemorySaver(),
+        )
+
+        parts = _stream(agent)
+
+        assert _modes_with_raw_email(parts) == []
+        assert _steps_with_raw_email(agent.get_state_history(_THREAD)) == []
+        assert _streamed_messages(parts) == [(AIMessage, "Reach me at [REDACTED_EMAIL] today.")]
+
+    async def test_output_pii_never_streams_or_persists_async(self) -> None:
+        agent = create_agent(
+            _email_model(),
+            [],
+            middleware=[PIIMiddleware("email", apply_to_output=True)],
+            checkpointer=InMemorySaver(),
+        )
+
+        parts = await _astream(agent)
+
+        history = [snapshot async for snapshot in agent.aget_state_history(_THREAD)]
+        assert _modes_with_raw_email(parts) == []
+        assert _steps_with_raw_email(history) == []
+        assert _streamed_messages(parts) == [(AIMessage, "Reach me at [REDACTED_EMAIL] today.")]
+
+    def test_output_pii_never_persists_with_invoke(self) -> None:
+        agent = create_agent(
+            _email_model(),
+            [],
+            middleware=[PIIMiddleware("email", apply_to_output=True)],
+            checkpointer=InMemorySaver(),
+        )
+
+        result = agent.invoke({"messages": [HumanMessage("hi")]}, _THREAD)
+
+        assert result["messages"][-1].content == "Reach me at [REDACTED_EMAIL] today."
+        assert _steps_with_raw_email(agent.get_state_history(_THREAD)) == []
+
+    @_LOOKUP_TOOLS
+    def test_tool_result_pii_never_streams_or_persists(self, lookup: BaseTool) -> None:
+        agent = create_agent(
+            _model_calling(lookup.name),
+            [lookup],
+            middleware=[PIIMiddleware("email", apply_to_tool_results=True)],
+            checkpointer=InMemorySaver(),
+        )
+
+        parts = _stream(agent)
+
+        assert _modes_with_raw_email(parts) == []
+        assert _steps_with_raw_email(agent.get_state_history(_THREAD)) == []
+        assert {part["type"] for part in parts} == {"messages", "updates", "values", "checkpoints"}
+
+    @_LOOKUP_TOOLS
+    async def test_tool_result_pii_never_streams_or_persists_async(self, lookup: BaseTool) -> None:
+        agent = create_agent(
+            _model_calling(lookup.name),
+            [lookup],
+            middleware=[PIIMiddleware("email", apply_to_tool_results=True)],
+            checkpointer=InMemorySaver(),
+        )
+
+        parts = await _astream(agent)
+
+        history = [snapshot async for snapshot in agent.aget_state_history(_THREAD)]
+        assert _modes_with_raw_email(parts) == []
+        assert _steps_with_raw_email(history) == []
+        assert {part["type"] for part in parts} == {"messages", "updates", "values", "checkpoints"}
+
+    @pytest.mark.parametrize("apply_to_output", [True, False], ids=["output", "tool_results"])
+    def test_block_strategy_raises_before_any_pii_streams(self, *, apply_to_output: bool) -> None:
+        agent = create_agent(
+            _email_model() if apply_to_output else _model_calling(lookup_user.name),
+            [] if apply_to_output else [lookup_user],
+            middleware=[
+                PIIMiddleware(
+                    "email",
+                    strategy="block",
+                    apply_to_output=apply_to_output,
+                    apply_to_tool_results=not apply_to_output,
+                )
+            ],
+            checkpointer=InMemorySaver(),
+        )
+        parts: list[StreamPart[Any, Any]] = []
+
+        with pytest.raises(PIIDetectionError):
+            parts.extend(
+                agent.stream(
+                    {"messages": [HumanMessage("hi")]},
+                    _THREAD,
+                    stream_mode=_STREAM_MODES,
+                    version="v2",
+                )
+            )
+
+        assert _modes_with_raw_email(parts) == []
+        assert _steps_with_raw_email(agent.get_state_history(_THREAD)) == []
+
+    def test_stacked_pii_middleware_keep_every_type_off_the_stream(self) -> None:
+        model = GenericFakeChatModel(
+            messages=iter([AIMessage(f"Mail {_RAW_EMAIL} from 192.168.1.100")])
+        )
+        agent = create_agent(
+            model,
+            [],
+            middleware=[
+                PIIMiddleware("email", apply_to_output=True),
+                PIIMiddleware("ip", strategy="mask", apply_to_output=True),
+            ],
+            checkpointer=InMemorySaver(),
+        )
+
+        parts = _stream(agent)
+
+        assert [part["type"] for part in parts if "192.168.1.100" in repr(part["data"])] == []
+        assert _modes_with_raw_email(parts) == []
+        assert _streamed_messages(parts) == [(AIMessage, "Mail [REDACTED_EMAIL] from *.*.*.100")]
+
+    def test_model_swapped_in_by_a_later_middleware_is_hidden_too(self) -> None:
+        @wrap_model_call
+        def swap_model(
+            request: ModelRequest, handler: Callable[[ModelRequest], ModelResponse]
+        ) -> ModelResponse:
+            return handler(request.override(model=_email_model()))
+
+        agent = create_agent(
+            GenericFakeChatModel(messages=iter([])),
+            [],
+            middleware=[PIIMiddleware("email", apply_to_output=True), swap_model],
+            checkpointer=InMemorySaver(),
+        )
+
+        parts = _stream(agent)
+
+        assert _modes_with_raw_email(parts) == []
+        assert _streamed_messages(parts) == [(AIMessage, "Reach me at [REDACTED_EMAIL] today.")]
+
+    def test_output_of_a_model_bound_with_its_own_tags_never_streams(self) -> None:
+        agent = create_agent(  # type: ignore[call-overload]
+            _email_model().with_config(tags=["support"]),
+            [],
+            middleware=[PIIMiddleware("email", apply_to_output=True)],
+            checkpointer=InMemorySaver(),
+        )
+
+        parts = _stream(agent)
+
+        assert _modes_with_raw_email(parts) == []
+        assert _streamed_messages(parts) == [(AIMessage, "Reach me at [REDACTED_EMAIL] today.")]
+
+    def test_model_tokens_still_stream_without_apply_to_output(self) -> None:
+        agent = create_agent(
+            GenericFakeChatModel(messages=iter([AIMessage("hello there")])),
+            [],
+            middleware=[PIIMiddleware("email", apply_to_tool_results=True)],
+        )
+
+        parts = list(
+            agent.stream({"messages": [HumanMessage("hi")]}, stream_mode="messages", version="v2")
+        )
+
+        assert [part["data"][0].content for part in parts if part["type"] == "messages"] == [
+            "hello",
+            " ",
+            "there",
+        ]
+
+
 # ============================================================================
 # Stream Transformer Tests
 # ============================================================================
 
 
-def _make_delta_event(text: str, *, index: int = 0, run_id: str = "r1") -> dict[str, Any]:
+def _make_delta_event(text: str, *, index: int = 0, run_id: str = "r1") -> ProtocolEvent:
     """Build a `messages` protocol event for a text content-block delta."""
     return {
         "type": "event",
@@ -735,7 +1145,7 @@ def _make_delta_event(text: str, *, index: int = 0, run_id: str = "r1") -> dict[
     }
 
 
-def _make_finish_event(text: str, *, index: int = 0, run_id: str = "r1") -> dict[str, Any]:
+def _make_finish_event(text: str, *, index: int = 0, run_id: str = "r1") -> ProtocolEvent:
     """Build a `messages` protocol event for content-block-finish on a text block."""
     return {
         "type": "event",
@@ -755,7 +1165,7 @@ def _make_finish_event(text: str, *, index: int = 0, run_id: str = "r1") -> dict
     }
 
 
-def _emitted_text(events: list[dict[str, Any]]) -> str:
+def _emitted_text(events: list[ProtocolEvent]) -> tuple[str, dict[int, str]]:
     """Concatenate delta + finalized text the way a streaming consumer would."""
     parts = []
     final_by_index: dict[int, str] = {}
@@ -772,10 +1182,57 @@ def _emitted_text(events: list[dict[str, Any]]) -> str:
                 final_by_index[payload["index"]] = content["text"]
     # Concatenated delta stream is what the consumer sees in real time;
     # finalized text is the snapshot. Return both via a tuple-like dict.
-    return "".join(parts), final_by_index  # type: ignore[return-value]
+    return "".join(parts), final_by_index
 
 
-def _run_transformer(transformer: Any, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _make_tool_call_delta_event(
+    delta: dict[str, Any], *, index: int = 0, run_id: str = "r1"
+) -> ProtocolEvent:
+    """Build a `messages` protocol event for a tool-call content-block delta."""
+    return {
+        "type": "event",
+        "method": "messages",
+        "params": {
+            "namespace": [],
+            "timestamp": 0,
+            "data": (
+                {"event": "content-block-delta", "index": index, "delta": delta},
+                {"run_id": run_id},
+            ),
+        },
+    }
+
+
+def _tool_call_slice(args: str) -> dict[str, Any]:
+    return {"type": "tool-call-delta", "args": args}
+
+
+def _tool_call_snapshot(args: str | None = None, **fields: Any) -> dict[str, Any]:
+    if args is not None:
+        fields["args"] = args
+    return {"type": "block-delta", "fields": {"type": "tool_call_chunk", **fields}}
+
+
+def _emitted_tool_call_args(events: list[ProtocolEvent]) -> str:
+    """Rebuild streamed tool-call args the way a consumer would.
+
+    `tool-call-delta` appends its slice; a `block-delta` carrying `args`
+    replaces them.
+    """
+    args = ""
+    for event in events:
+        payload = event["params"]["data"][0]
+        if payload.get("event") != "content-block-delta":
+            continue
+        delta = payload["delta"]
+        if delta.get("type") == "tool-call-delta":
+            args += delta["args"]
+        elif delta.get("type") == "block-delta" and "args" in delta["fields"]:
+            args = delta["fields"]["args"]
+    return args
+
+
+def _run_transformer(transformer: Any, events: list[ProtocolEvent]) -> list[ProtocolEvent]:
     """Feed events through the transformer (mutates in place) and return them."""
     for event in events:
         transformer.process(event)
@@ -840,6 +1297,7 @@ class TestPIIStreamTransformer:
         redacted = transformer._redact_value(msg)
 
         # Original untouched.
+        assert isinstance(msg.content[0], dict)
         assert msg.content[0]["text"] == "Reach me at alice@example.com"
         # Redacted copy walked every block.
         assert "alice@example.com" not in redacted.content[0]["text"]
@@ -898,7 +1356,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule, lookback=32)
 
-        events = [
+        events: list[ProtocolEvent] = [
             {
                 "type": "event",
                 "method": "messages",
@@ -953,7 +1411,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email", strategy="block").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "messages",
             "params": {
@@ -986,7 +1444,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)  # default lookback=128
 
-        events = [
+        events: list[ProtocolEvent] = [
             {
                 "type": "event",
                 "method": "messages",
@@ -1031,7 +1489,7 @@ class TestPIIStreamTransformer:
 
         # 50-char args with PII near the start; emit_end = 50 - 8 = 42.
         args = '{"to": "alice@example.com", "subject": "hi"}'
-        events = [
+        events: list[ProtocolEvent] = [
             {
                 "type": "event",
                 "method": "messages",
@@ -1082,7 +1540,7 @@ class TestPIIStreamTransformer:
             '{"to": "alice@example',
             '{"to": "alice@example.com"}',
         ]
-        events = [
+        events: list[ProtocolEvent] = [
             {
                 "type": "event",
                 "method": "messages",
@@ -1124,7 +1582,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        events = [
+        events: list[ProtocolEvent] = [
             {
                 "type": "event",
                 "method": "messages",
@@ -1156,7 +1614,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email", strategy="block").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "messages",
             "params": {
@@ -1192,7 +1650,7 @@ class TestPIIStreamTransformer:
             ],
             id="m1",
         )
-        event: dict[str, Any] = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "messages",
             "params": {
@@ -1217,7 +1675,7 @@ class TestPIIStreamTransformer:
             ],
             id="m1",
         )
-        event: dict[str, Any] = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "messages",
             "params": {
@@ -1235,7 +1693,7 @@ class TestPIIStreamTransformer:
         transformer = _PIIStreamTransformer(rule=rule)
 
         msg = ToolMessage(content="Result: alice@example.com", tool_call_id="c1", id="m1")
-        event: dict[str, Any] = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "messages",
             "params": {
@@ -1258,7 +1716,7 @@ class TestPIIStreamTransformer:
         """Tools events route to the new handler without error."""
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "tools",
             "params": {
@@ -1279,7 +1737,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "tools",
             "params": {
@@ -1303,7 +1761,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "tools",
             "params": {
@@ -1365,7 +1823,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        events = [
+        events: list[ProtocolEvent] = [
             {
                 "type": "event",
                 "method": "messages",
@@ -1403,6 +1861,7 @@ class TestPIIStreamTransformer:
             content="",
             invalid_tool_calls=[
                 InvalidToolCall(
+                    type="invalid_tool_call",
                     name="send_email",
                     args='{"to": "alice@example.com"} BROKEN',
                     id="c1",
@@ -1411,16 +1870,18 @@ class TestPIIStreamTransformer:
             ],
             id="m1",
         )
-        redacted = transformer._redact_value(msg)
+        redacted: AIMessage = transformer._redact_value(msg)
+        assert redacted.invalid_tool_calls[0]["args"] is not None
         assert "alice@example.com" not in redacted.invalid_tool_calls[0]["args"]
         assert "[REDACTED_EMAIL]" in redacted.invalid_tool_calls[0]["args"]
+        assert msg.invalid_tool_calls[0]["args"] is not None
         assert "alice@example.com" in msg.invalid_tool_calls[0]["args"]
 
     def test_tool_started_input_is_redacted(self) -> None:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "tools",
             "params": {
@@ -1445,7 +1906,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule, lookback=64)
 
-        events = [
+        events: list[ProtocolEvent] = [
             {
                 "type": "event",
                 "method": "tools",
@@ -1483,7 +1944,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "tools",
             "params": {
@@ -1506,7 +1967,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "tools",
             "params": {
@@ -1529,7 +1990,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "tools",
             "params": {
@@ -1551,7 +2012,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule, lookback=64)
 
-        delta_event = {
+        delta_event: ProtocolEvent = {
             "type": "event",
             "method": "tools",
             "params": {
@@ -1567,7 +2028,7 @@ class TestPIIStreamTransformer:
         transformer.process(delta_event)
         assert "c1" in transformer._tool_buffers
 
-        finish_event = {
+        finish_event: ProtocolEvent = {
             "type": "event",
             "method": "tools",
             "params": {
@@ -1588,7 +2049,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email", strategy="block").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "tools",
             "params": {
@@ -1609,7 +2070,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email", strategy="block").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        event = {
+        event: ProtocolEvent = {
             "type": "event",
             "method": "messages",
             "params": {
@@ -1636,6 +2097,93 @@ class TestPIIStreamTransformer:
         with pytest.raises(PIIDetectionError):
             transformer.process(event)
 
+    @pytest.mark.parametrize(
+        "make_delta",
+        [
+            pytest.param(_tool_call_slice, id="slices"),
+            pytest.param(_tool_call_snapshot, id="snapshots"),
+        ],
+    )
+    def test_tool_call_pii_straddling_deltas_is_redacted(
+        self, make_delta: Callable[[str], dict[str, Any]]
+    ) -> None:
+        """PII split across tool-call deltas never reaches the wire, in either form.
+
+        `tool-call-delta` slices go through the same lookback buffer as
+        text; `block-delta` snapshots (older cores) are redacted whole.
+        Either way the consumer rebuilds the same args: the redacted args
+        minus the held-back tail that `content-block-finish` carries.
+        """
+        rule = RedactionRule(pii_type="email").resolve()
+        transformer = _PIIStreamTransformer(rule=rule, lookback=8)
+
+        slices = ['{"to": "alice', '@example.com", ', '"subject": "hi"}']
+        args = ["".join(slices[: i + 1]) for i in range(len(slices))]
+        parts = slices if make_delta is _tool_call_slice else args
+        events = [_make_tool_call_delta_event(make_delta(p)) for p in parts]
+        _run_transformer(transformer, events)
+
+        assert _emitted_tool_call_args(events) == '{"to": "[REDACTED_EMAIL]", "subject'
+
+    def test_unknown_delta_variant_passes_through(self) -> None:
+        """An unknown delta variant is left as is and doesn't disturb the buffer."""
+        rule = RedactionRule(pii_type="email").resolve()
+        transformer = _PIIStreamTransformer(rule=rule, lookback=8)
+
+        unknown = {"type": "future-delta", "args": "x"}
+        events = [
+            _make_tool_call_delta_event(_tool_call_slice('{"to": "alice')),
+            _make_tool_call_delta_event(dict(unknown)),
+            _make_tool_call_delta_event(_tool_call_slice('@example.com", ')),
+            _make_tool_call_delta_event(_tool_call_slice('"subject": "hi"}')),
+        ]
+        _run_transformer(transformer, events)
+
+        assert events[1]["params"]["data"][0]["delta"] == unknown
+        assert _emitted_tool_call_args(events) == '{"to": "[REDACTED_EMAIL]", "subject'
+
+    def test_tool_call_slices_after_a_snapshot_extend_what_it_emitted(self) -> None:
+        """A snapshot's withheld tail is the prefix later slices append to."""
+        rule = RedactionRule(pii_type="email").resolve()
+        transformer = _PIIStreamTransformer(rule=rule, lookback=8)
+
+        events = [
+            _make_tool_call_delta_event(_tool_call_snapshot('{"to": "alice')),
+            _make_tool_call_delta_event(_tool_call_slice('@example.com", ')),
+            _make_tool_call_delta_event(_tool_call_slice('"subject": "hi"}')),
+        ]
+        _run_transformer(transformer, events)
+
+        assert _emitted_tool_call_args(events) == '{"to": "[REDACTED_EMAIL]", "subject'
+
+    def test_tool_call_delta_block_strategy_raises(self) -> None:
+        """`block` raises as soon as PII completes across tool-call slices."""
+        rule = RedactionRule(pii_type="email", strategy="block").resolve()
+        transformer = _PIIStreamTransformer(rule=rule)
+
+        transformer.process(_make_tool_call_delta_event(_tool_call_slice('{"to": "alice')))
+        with pytest.raises(PIIDetectionError):
+            transformer.process(_make_tool_call_delta_event(_tool_call_slice('@example.com"}')))
+
+    def test_args_free_block_delta_between_slices_passes_through(self) -> None:
+        """A late `id` / `name` update leaves the slices' buffer intact."""
+        rule = RedactionRule(pii_type="email").resolve()
+        transformer = _PIIStreamTransformer(rule=rule, lookback=8)
+
+        late_id = _tool_call_snapshot(id="c1", name="send_email")
+        events = [
+            _make_tool_call_delta_event(_tool_call_slice('{"to": "alice')),
+            _make_tool_call_delta_event(late_id),
+            _make_tool_call_delta_event(_tool_call_slice('@example.com", ')),
+            _make_tool_call_delta_event(_tool_call_slice('"subject": "hi"}')),
+        ]
+        _run_transformer(transformer, events)
+
+        assert events[1]["params"]["data"][0]["delta"] == _tool_call_snapshot(
+            id="c1", name="send_email"
+        )
+        assert _emitted_tool_call_args(events) == '{"to": "[REDACTED_EMAIL]", "subject'
+
     def test_pii_fully_inside_one_delta_is_redacted_on_finalize(self) -> None:
         """A delta shorter than `lookback` is held until finalize redacts the snapshot."""
         rule = RedactionRule(pii_type="email").resolve()
@@ -1646,7 +2194,7 @@ class TestPIIStreamTransformer:
             _make_finish_event("Reach me at alice@example.com tomorrow."),
         ]
         _run_transformer(transformer, events)
-        streamed, finals = _emitted_text(events)  # type: ignore[misc]
+        streamed, finals = _emitted_text(events)
 
         # The raw email never reaches the wire — the delta is held in the
         # lookback buffer and the finalize snapshot is the redacted text.
@@ -1665,7 +2213,7 @@ class TestPIIStreamTransformer:
             _make_finish_event("Hi, contact alice@example.com when ready"),
         ]
         _run_transformer(transformer, events)
-        streamed, finals = _emitted_text(events)  # type: ignore[misc]
+        streamed, finals = _emitted_text(events)
 
         # The held-buffer should have prevented the raw email from being
         # released until detection ran over the concatenation.
@@ -1695,7 +2243,7 @@ class TestPIIStreamTransformer:
             _make_finish_event(text),
         ]
         _run_transformer(transformer, events)
-        streamed, finals = _emitted_text(events)  # type: ignore[misc]
+        streamed, finals = _emitted_text(events)
 
         # No prefix of the email reaches the wire.
         assert email not in streamed
@@ -1716,7 +2264,7 @@ class TestPIIStreamTransformer:
             _make_finish_event("Card: 5425 2334 3010 9903 next"),
         ]
         _run_transformer(transformer, events)
-        streamed, finals = _emitted_text(events)  # type: ignore[misc]
+        streamed, finals = _emitted_text(events)
 
         # No prefix of the card may reach the wire — the lookback buffer
         # holds whitespace-separated groups until detection runs over the
@@ -1762,7 +2310,7 @@ class TestPIIStreamTransformer:
         transformer.process(clean_event)  # no raise yet
 
         # Second delta completes the email — detection fires, raises.
-        completing_event = _make_delta_event("@example.com soon")
+        completing_event: ProtocolEvent = _make_delta_event("@example.com soon")
         with pytest.raises(PIIDetectionError):
             transformer.process(completing_event)
 
@@ -1777,7 +2325,7 @@ class TestPIIStreamTransformer:
             _make_finish_event("Hello there, how are you?"),
         ]
         _run_transformer(transformer, events)
-        streamed, finals = _emitted_text(events)  # type: ignore[misc]
+        streamed, finals = _emitted_text(events)
 
         # Deltas hold everything back; the finalize event carries the
         # whole block at once. `ChatModelStream._resolve_block_text`
@@ -1801,7 +2349,7 @@ class TestPIIStreamTransformer:
             _make_finish_event("alice@example.com"),
         ]
         _run_transformer(transformer, events)
-        _, finals = _emitted_text(events)  # type: ignore[misc]
+        _, finals = _emitted_text(events)
 
         assert "alice@example.com" not in finals[0]
         assert "[REDACTED_EMAIL]" in finals[0]
@@ -1851,7 +2399,7 @@ class TestPIIStreamTransformer:
         assert ("r1", 0) in transformer._buffers
 
         # message-finish for the run wipes any (run-id, *) entries.
-        message_finish_event = {
+        message_finish_event: ProtocolEvent = {
             "type": "event",
             "method": "messages",
             "params": {
@@ -1886,7 +2434,7 @@ class TestPIIStreamTransformer:
             _make_finish_event("hello alice@example.com goodbye"),
         ]
         _run_transformer(transformer, events)
-        _, finals = _emitted_text(events)  # type: ignore[misc]
+        _, finals = _emitted_text(events)
         # The finalized snapshot always re-runs detection over the full text.
         assert "alice@example.com" not in finals[0]
 
@@ -1901,7 +2449,7 @@ class TestPIIStreamTransformer:
         rule = RedactionRule(pii_type="email").resolve()
         transformer = _PIIStreamTransformer(rule=rule)
 
-        data_event = {
+        data_event: ProtocolEvent = {
             "type": "event",
             "method": "messages",
             "params": {
@@ -1934,7 +2482,7 @@ class TestPIIStreamTransformer:
         agent = create_agent(model, [], middleware=[PIIMiddleware("email", apply_to_output=True)])
 
         run = agent.stream_events({"messages": [HumanMessage("hi")]}, version="v3")
-        transformers = run._mux._transformers  # type: ignore[attr-defined]
+        transformers = run._mux._transformers
 
         pii_idx = next(
             i for i, t in enumerate(transformers) if isinstance(t, _PIIStreamTransformer)
@@ -2013,13 +2561,10 @@ class TestPIIStreamingEndToEnd:
                     content = payload.get("content") or {}
                     if content.get("type") == "text":
                         surfaces.append(content.get("text", ""))
-            # Legacy `(BaseMessage, metadata)` shape: message carries text
-            # directly on `.content`. The langgraph→langchain adapter falls
-            # back to this when `_astream` isn't streaming chunks.
+            # Legacy `(BaseMessage, metadata)` shape: a whole message, sent
+            # when the model streams no chunks or its call is tagged `nostream`.
             elif isinstance(payload, BaseMessage):
-                content = payload.content
-                if isinstance(content, str):
-                    surfaces.append(content)
+                surfaces.append(payload.text)
 
         # Every observed text surface — deltas, finalized snapshots, or
         # legacy whole-message payloads — must already be redacted.
@@ -2088,8 +2633,6 @@ class TestPIIStreamingEndToEnd:
         surfaces: list[str] = []
         run = await agent.astream_events({"messages": [HumanMessage("hi")]}, version="v3")
         async for event in run:
-            if not isinstance(event, dict):
-                continue
             data = event.get("params", {}).get("data")
             if isinstance(data, tuple) and len(data) == 2:
                 p = data[0]
@@ -2107,7 +2650,9 @@ class TestPIIStreamingEndToEnd:
                             surfaces.append(str(c.get("args")))
                     elif p.get("event") == "content-block-delta":
                         d = p.get("delta") or {}
-                        if d.get("type") == "block-delta":
+                        if d.get("type") == "tool-call-delta":
+                            surfaces.append(str(d.get("args", "")))
+                        elif d.get("type") == "block-delta":
                             f = d.get("fields") or {}
                             if f.get("type") in {
                                 "tool_call_chunk",
@@ -2162,8 +2707,6 @@ class TestPIIStreamingEndToEnd:
         surfaces: list[str] = []
         run = await agent.astream_events({"messages": [HumanMessage("hi")]}, version="v3")
         async for event in run:
-            if not isinstance(event, dict):
-                continue
             data = event.get("params", {}).get("data")
             if isinstance(data, tuple) and len(data) == 2:
                 p = data[0]

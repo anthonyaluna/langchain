@@ -1,5 +1,5 @@
 import os
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest import mock
 
 import pytest
@@ -13,6 +13,9 @@ from langchain.chat_models.base import _BUILTIN_PROVIDERS, _attempt_infer_model_
 
 if TYPE_CHECKING:
     from langchain_core.language_models import BaseChatModel
+    from langchain_openai import ChatOpenAI
+
+OPENAI_TEST_MODEL = "gpt-5.5"
 
 EXPECTED_ALL = [
     "init_chat_model",
@@ -34,7 +37,7 @@ def test_all_imports() -> None:
 @pytest.mark.parametrize(
     ("model_name", "model_provider"),
     [
-        ("gpt-4o", "openai"),
+        (OPENAI_TEST_MODEL, "openai"),
         ("claude-opus-4-1", "anthropic"),
         ("accounts/fireworks/models/mixtral-8x7b-instruct", "fireworks"),
         ("mixtral-8x7b-32768", "groq"),
@@ -51,6 +54,84 @@ def test_init_chat_model(model_name: str, model_provider: str | None) -> None:
         api_key="foo",
     )
     assert llm1.dict() == llm2.dict()
+
+
+@pytest.mark.requires("langchain_openai")
+@mock.patch.dict(
+    os.environ,
+    {
+        "LANGSMITH_GATEWAY_API_KEY": "gateway-key",
+        "LANGSMITH_API_KEY": "langsmith-key",
+    },
+    clear=True,
+)
+def test_init_chat_model_langsmith_defaults() -> None:
+    model = cast("ChatOpenAI", init_chat_model("langsmith:moonshotai/kimi-k3"))
+
+    assert model.model_name == "moonshotai/kimi-k3"
+    assert model.openai_api_base == "https://gateway.smith.langchain.com/v1"
+    assert isinstance(model.openai_api_key, SecretStr)
+    assert model.openai_api_key.get_secret_value() == "gateway-key"
+    assert model.use_responses_api is True
+
+
+@pytest.mark.requires("langchain_openai")
+@mock.patch.dict(os.environ, {"LANGSMITH_API_KEY": "langsmith-key"}, clear=True)
+def test_init_chat_model_langsmith_api_key_fallback() -> None:
+    model = cast("ChatOpenAI", init_chat_model("langsmith:moonshotai/kimi-k3"))
+
+    assert model.openai_api_base == "https://gateway.smith.langchain.com/v1"
+    assert isinstance(model.openai_api_key, SecretStr)
+    assert model.openai_api_key.get_secret_value() == "langsmith-key"
+
+
+@pytest.mark.requires("langchain_openai")
+@mock.patch.dict(
+    os.environ,
+    {
+        "LANGSMITH_GATEWAY": "https://eu.gateway.example.com/",
+        "LANGSMITH_API_KEY": "langsmith-key",
+    },
+    clear=True,
+)
+def test_init_chat_model_langsmith_custom_gateway() -> None:
+    model = cast(
+        "ChatOpenAI",
+        init_chat_model(
+            "moonshotai/kimi-k3",
+            model_provider="langsmith",
+            use_responses_api=False,
+        ),
+    )
+
+    assert model.openai_api_base == "https://eu.gateway.example.com/v1"
+    assert isinstance(model.openai_api_key, SecretStr)
+    assert model.openai_api_key.get_secret_value() == "langsmith-key"
+    assert model.use_responses_api is True
+
+
+@pytest.mark.requires("langchain_openai")
+@mock.patch.dict(
+    os.environ,
+    {
+        "LANGSMITH_GATEWAY": "https://eu.gateway.example.com",
+        "LANGSMITH_GATEWAY_API_KEY": "gateway-key",
+    },
+    clear=True,
+)
+def test_init_chat_model_langsmith_explicit_config() -> None:
+    model = cast(
+        "ChatOpenAI",
+        init_chat_model(
+            "langsmith:moonshotai/kimi-k3",
+            base_url="https://apac.gateway.example.com/v1",
+            api_key="explicit-key",
+        ),
+    )
+
+    assert model.openai_api_base == "https://apac.gateway.example.com/v1"
+    assert isinstance(model.openai_api_key, SecretStr)
+    assert model.openai_api_key.get_secret_value() == "explicit-key"
 
 
 def test_init_chat_model_rejects_model_object() -> None:
@@ -74,13 +155,23 @@ def test_supported_providers_is_sorted() -> None:
     assert list(_BUILTIN_PROVIDERS) == sorted(_BUILTIN_PROVIDERS.keys())
 
 
+def test_bedrock_mantle_providers_registered() -> None:
+    """Mantle providers map to the `langchain_aws` Mantle chat model classes."""
+    assert _BUILTIN_PROVIDERS["bedrock_mantle_openai"][:2] == (
+        "langchain_aws",
+        "ChatOpenAIMantle",
+    )
+    assert _BUILTIN_PROVIDERS["bedrock_mantle_anthropic"][:2] == (
+        "langchain_aws",
+        "ChatAnthropicMantle",
+    )
+
+
 @pytest.mark.parametrize(
     ("model_name", "expected_provider"),
     [
-        ("gpt-4o", "openai"),
-        ("o1-mini", "openai"),
-        ("o3-mini", "openai"),
-        ("chatgpt-4o-latest", "openai"),
+        (OPENAI_TEST_MODEL, "openai"),
+        ("o3", "openai"),
         ("text-davinci-003", "openai"),
         ("claude-3-haiku-20240307", "anthropic"),
         ("command-r-plus", "cohere"),
@@ -99,10 +190,48 @@ def test_supported_providers_is_sorted() -> None:
         ("grok-beta", "xai"),
         ("sonar-small", "perplexity"),
         ("solar-pro", "upstage"),
+        ("unknown-model", None),
     ],
 )
-def test_attempt_infer_model_provider(model_name: str, expected_provider: str) -> None:
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_attempt_infer_model_provider(model_name: str, expected_provider: str | None) -> None:
     assert _attempt_infer_model_provider(model_name) == expected_provider
+
+
+@pytest.mark.parametrize("model_name", ["gemini-2.5-pro", "Gemini-2.5-pro"])
+def test_init_chat_model_warns_for_inferred_google_provider(model_name: str) -> None:
+    with (
+        mock.patch("langchain.chat_models.base._get_chat_model_creator") as get_creator,
+        pytest.warns(
+            DeprecationWarning, match="Inferred `model_provider='google_vertexai'`"
+        ) as info,
+    ):
+        init_chat_model(model_name)
+
+    get_creator.assert_called_once_with("google_vertexai")
+    get_creator.return_value.assert_called_once_with(model=model_name)
+    assert len(info) == 1
+    assert info[0].filename == __file__
+
+
+@pytest.mark.parametrize(
+    ("model_name", "model_provider", "expected_provider"),
+    [
+        ("gemini-2.5-pro", "google_vertexai", "google_vertexai"),
+        ("gemini-2.5-pro", "google_genai", "google_genai"),
+        ("google_vertexai:gemini-2.5-pro", None, "google_vertexai"),
+        ("google_genai:gemini-2.5-pro", None, "google_genai"),
+    ],
+)
+@pytest.mark.filterwarnings("error::DeprecationWarning")
+def test_init_chat_model_does_not_warn_for_explicit_google_provider(
+    model_name: str, model_provider: str | None, expected_provider: str
+) -> None:
+    with mock.patch("langchain.chat_models.base._get_chat_model_creator") as get_creator:
+        init_chat_model(model_name, model_provider=model_provider)
+
+    get_creator.assert_called_once_with(expected_provider)
+    get_creator.return_value.assert_called_once_with(model="gemini-2.5-pro")
 
 
 @pytest.mark.requires("langchain_openai")
@@ -130,7 +259,7 @@ def test_configurable() -> None:
     model.get_num_tokens("hello")  # AttributeError!
 
     # This works - provides model at runtime
-    response = model.invoke("Hello", config={"configurable": {"model": "gpt-4o"}})
+    response = model.invoke("Hello", config={"configurable": {"model": "gpt-5.5"}})
     ```
     """
     model = init_chat_model()
@@ -164,9 +293,9 @@ def test_configurable() -> None:
     # Can iteratively call declarative methods.
     model_with_config = model_with_tools.with_config(
         RunnableConfig(tags=["foo"]),
-        configurable={"model": "gpt-4o"},
+        configurable={"model": OPENAI_TEST_MODEL},
     )
-    assert model_with_config.model_name == "gpt-4o"  # type: ignore[attr-defined]
+    assert model_with_config.model_name == OPENAI_TEST_MODEL  # type: ignore[attr-defined]
 
     for method in ("get_num_tokens", "get_num_tokens_from_messages"):
         assert hasattr(model_with_config, method)
@@ -176,8 +305,9 @@ def test_configurable() -> None:
         "bound": {
             "name": None,
             "disable_streaming": False,
+            "require_finish_signal": None,
             "disabled_params": None,
-            "model_name": "gpt-4o",
+            "model_name": OPENAI_TEST_MODEL,
             "temperature": None,
             "model_kwargs": {},
             "openai_api_key": SecretStr("foo"),
@@ -195,6 +325,7 @@ def test_configurable() -> None:
             "context_management": None,
             "include": None,
             "seed": None,
+            "prompt_cache_options": None,
             "service_tier": None,
             "logprobs": None,
             "top_logprobs": None,
@@ -226,7 +357,7 @@ def test_configurable() -> None:
         "config": {
             "callbacks": None,
             "configurable": {},
-            "metadata": {"model": "gpt-4o"},
+            "metadata": {"model": OPENAI_TEST_MODEL},
             "recursion_limit": 25,
             "tags": ["foo"],
         },
@@ -256,9 +387,9 @@ def test_configurable_with_default() -> None:
     Example:
     ```python
     # This creates a configurable model with default parameters (model)
-    model = init_chat_model("gpt-4o", configurable_fields="any", config_prefix="bar")
+    model = init_chat_model("gpt-5.5", configurable_fields="any", config_prefix="bar")
 
-    # This works immediately - uses default gpt-4o
+    # This works immediately - uses default gpt-5.5
     tokens = model.get_num_tokens("hello")
 
     # This also works - switches to Claude at runtime
@@ -267,7 +398,7 @@ def test_configurable_with_default() -> None:
     )
     ```
     """
-    model = init_chat_model("gpt-4o", configurable_fields="any", config_prefix="bar")
+    model = init_chat_model(OPENAI_TEST_MODEL, configurable_fields="any", config_prefix="bar")
     for method in (
         "invoke",
         "ainvoke",
@@ -285,7 +416,7 @@ def test_configurable_with_default() -> None:
     for method in ("get_num_tokens", "get_num_tokens_from_messages", "dict"):
         assert hasattr(model, method)
 
-    assert model.model_name == "gpt-4o"
+    assert model.model_name == OPENAI_TEST_MODEL
 
     model_with_tools = model.bind_tools(
         [{"name": "foo", "description": "foo", "parameters": {}}],
@@ -293,18 +424,19 @@ def test_configurable_with_default() -> None:
 
     model_with_config = model_with_tools.with_config(
         RunnableConfig(tags=["foo"]),
-        configurable={"bar_model": "claude-sonnet-4-5-20250929"},
+        configurable={"bar_model": "claude-sonnet-5-5", "bar_max_tokens": 64000},
     )
 
-    assert model_with_config.model == "claude-sonnet-4-5-20250929"  # type: ignore[attr-defined]
+    assert model_with_config.model == "claude-sonnet-5-5"  # type: ignore[attr-defined]
 
     expected: dict[str, Any] = {
         "name": None,
         "bound": {
             "name": None,
             "disable_streaming": False,
-            "effort": None,
-            "model": "claude-sonnet-4-5-20250929",
+            "require_finish_signal": None,
+            "reasoning_effort": None,
+            "model": "claude-sonnet-5-5",
             "mcp_servers": None,
             "max_tokens": 64000,
             "temperature": None,
@@ -317,12 +449,15 @@ def test_configurable_with_default() -> None:
             "anthropic_api_url": "https://api.anthropic.com",
             "anthropic_proxy": None,
             "context_management": None,
+            "container": None,
             "anthropic_api_key": SecretStr("bar"),
+            "anthropic_auth_token": None,
             "betas": None,
             "default_headers": None,
             "model_kwargs": {},
             "reuse_last_container": None,
             "inference_geo": None,
+            "user_profile_id": None,
             "streaming": False,
             "stream_usage": True,
             "output_version": None,

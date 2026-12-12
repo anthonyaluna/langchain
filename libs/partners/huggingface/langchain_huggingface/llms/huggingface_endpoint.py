@@ -4,7 +4,7 @@ import inspect
 import logging
 import os
 from collections.abc import AsyncIterator, Iterator, Mapping
-from typing import Any
+from typing import Any, Self
 from urllib.parse import urlparse
 
 from langchain_core.callbacks import (
@@ -15,7 +15,8 @@ from langchain_core.language_models.llms import LLM
 from langchain_core.outputs import GenerationChunk
 from langchain_core.utils import get_pydantic_field_names, secret_from_env
 from pydantic import ConfigDict, Field, SecretStr, model_validator
-from typing_extensions import Self
+
+from langchain_huggingface._version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -255,6 +256,12 @@ class HuggingFaceEndpoint(LLM):
             )
             raise ValueError(msg)
         return values
+
+    @model_validator(mode="after")
+    def _set_huggingface_version(self) -> Self:
+        """Set package version in metadata."""
+        self._add_version("langchain-huggingface", __version__)
+        return self
 
     @model_validator(mode="after")
     def validate_environment(self) -> Self:
